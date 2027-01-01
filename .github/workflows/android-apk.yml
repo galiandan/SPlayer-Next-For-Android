@@ -1,0 +1,182 @@
+# Android APK 自动构建与发布工作流
+# 推送 dev（涉及 Android / 移动端 / Rust audio-engine 改动）、推送 android-v* 标签或手动触发
+name: Android APK
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - "android-app/**"
+      - "src/mobile/**"
+      - "src/components/player/**"
+      - "src/services/playback.ts"
+      - "native/audio-engine/**"
+      - "vite.android.config.ts"
+      - "mobile.html"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "public/icons/**"
+      - ".github/workflows/android-apk.yml"
+    tags:
+      - "android-v*"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "同时创建/更新 GitHub Pre-release 并上传 APK"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: "24"
+  NDK_VERSION: "27.2.12479018"
+  ANDROID_COMPILE_SDK: "35"
+  ANDROID_BUILD_TOOLS: "35.0.0"
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build Android APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK, Platform and Build Tools
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-${ANDROID_COMPILE_SDK}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.8"
+
+      - name: Install Linux native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config
+
+      - name: Setup Rust toolchain (arm64-v8a)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64-v8a-ndk27
+          workspaces: ". -> target"
+
+      - name: Remove desktop npm mirror config
+        run: rm -f .npmrc
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+        env:
+          SKIP_NATIVE_BUILD: true
+
+      - name: Typecheck
+        run: pnpm typecheck
+        env:
+          SKIP_NATIVE_BUILD: true
+
+      - name: Build Android Web bundle
+        run: pnpm build:android-web
+
+      - name: Build Rust audio-engine (.so for arm64-v8a)
+        shell: bash
+        run: |
+          cargo ndk -t arm64-v8a --platform 26 \
+            -o android-app/app/src/main/jniLibs \
+            build --release -p audio-engine \
+            --no-default-features --features android-jni
+          cp "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            android-app/app/src/main/jniLibs/arm64-v8a/libc++_shared.so
+          ls -lh android-app/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Read app version metadata
+        id: meta
+        shell: bash
+        run: |
+          VER_NAME=$(grep -m1 'versionName' android-app/app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          VER_CODE=$(grep -m1 'versionCode' android-app/app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          TAG_NAME="android-v${VER_NAME}"
+          if [[ "${GITHUB_REF}" == refs/tags/android-v* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+          fi
+          echo "version_name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${VER_NAME} (Build ${VER_CODE}), tag: ${TAG_NAME}"
+
+      - name: Build Release (R8) & Debug APKs
+        run: gradle -p android-app assembleRelease assembleDebug --no-daemon
+
+      - name: Verify APK signatures and stage deliverables
+        shell: bash
+        run: |
+          APKSIGNER="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          mkdir -p dist-apk
+          REL_OUT="dist-apk/SPlayer-Next-Android-v${{ steps.meta.outputs.version_name }}-release.apk"
+          DBG_OUT="dist-apk/SPlayer-Next-Android-v${{ steps.meta.outputs.version_name }}-debug.apk"
+          cp android-app/app/build/outputs/apk/release/app-release.apk "$REL_OUT"
+          cp android-app/app/build/outputs/apk/debug/app-debug.apk "$DBG_OUT"
+          "$APKSIGNER" verify "$REL_OUT"
+          "$APKSIGNER" verify "$DBG_OUT"
+          ls -lh dist-apk/
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SPlayer-Next-Android-v${{ steps.meta.outputs.version_name }}-b${{ steps.meta.outputs.version_code }}
+          path: dist-apk/*.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Create/Update GitHub Pre-release
+        if: startsWith(github.ref, 'refs/tags/android-v') || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: Android v${{ steps.meta.outputs.version_name }} (Build ${{ steps.meta.outputs.version_code }})
+          prerelease: true
+          generate_release_notes: true
+          files: dist-apk/*.apk
