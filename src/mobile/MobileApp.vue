@@ -23,20 +23,27 @@ import {
   type NativeTrackMeta,
 } from "./androidBridge";
 import {
+  fetchNcmAccount,
+  fetchNcmDailySongs,
   fetchNcmPlaylists,
   fetchNcmPlaylistTracks,
+  fetchNcmUserPlaylists,
   fetchOnlineLyric,
   matchBestOnlineLyric,
+  searchLyricCandidates,
   searchOnline,
+  type LyricCandidate,
+  type NcmProfile,
+  type NcmUserPlaylist,
   type OnlinePlatform,
   type OnlinePlaylist,
 } from "./platformApi";
 import MobileIcon from "./MobileIcon.vue";
 
-type TabKey = "library" | "discover" | "search" | "settings";
+type TabKey = "library" | "discover" | "search" | "account";
 type LibraryView = "songs" | "albums" | "artists" | "folders";
 type PowerMode = "eco" | "balanced" | "vivid";
-type DrawerKind = "none" | "queue" | "dsp" | "lyric" | "url" | "more";
+type DrawerKind = "none" | "queue" | "dsp" | "lyric" | "url" | "more" | "cookie";
 
 const POWER_MODE_KEY = "splayer_mobile_power_mode";
 const LIBRARY_CACHE_KEY = "splayer_mobile_library_v1";
@@ -132,7 +139,11 @@ const useWebglBg = computed(() => powerMode.value !== "eco" && playerExpanded.va
 const bgFps = computed(() => (powerMode.value === "vivid" ? 30 : 12));
 const bgScale = computed(() => (powerMode.value === "vivid" ? 0.45 : 0.28));
 
-// 歌词状态
+// 歌词状态与回滚快照
+interface LyricSnapshot {
+  lines: LyricLine[];
+  sourceLabel: string;
+}
 const amllRef = ref<InstanceType<typeof AMLLLyrics> | null>(null);
 const lyricLines = shallowRef<LyricLine[]>([]);
 const lyricSourceLabel = ref("");
@@ -140,7 +151,51 @@ const matchingLyric = ref(false);
 const showTranslation = ref(true);
 const showRomanization = ref(true);
 const enableLyricBlur = ref(powerMode.value === "vivid");
+const originalLyricSnapshot = ref<LyricSnapshot | null>(null);
+const lyricRollbackStack = ref<LyricSnapshot[]>([]);
+const lyricSearchQuery = ref("");
+const lyricCandidates = shallowRef<LyricCandidate[]>([]);
+const searchingLyricCandidates = ref(false);
+const applyingCandidateId = ref("");
+const canRollbackLyric = computed(() => lyricRollbackStack.value.length > 0);
+const canRestoreOriginalLyric = computed(
+  () =>
+    originalLyricSnapshot.value !== null &&
+    (lyricRollbackStack.value.length > 0 ||
+      originalLyricSnapshot.value.sourceLabel !== lyricSourceLabel.value),
+);
 let lastLyricTrackKey = "";
+
+// 设置子页面与 NCM 账号状态
+const showSettingsPage = ref(false);
+const ncmLoggedIn = ref(false);
+const ncmProfile = ref<NcmProfile | null>(null);
+const ncmPlaylists = shallowRef<NcmUserPlaylist[]>([]);
+const loadingAccount = ref(false);
+const cookieInput = ref("");
+const accountPlaylist = ref<{
+  id: string;
+  name: string;
+  subtitle: string;
+  coverUrl: string;
+  isDaily?: boolean;
+} | null>(null);
+const accountPlaylistTracks = shallowRef<MobileQueueItem[]>([]);
+const loadingAccountTracks = ref(false);
+
+const likedPlaylist = computed(() => {
+  const uid = ncmProfile.value?.userId;
+  if (!uid) return ncmPlaylists.value[0] ?? null;
+  return ncmPlaylists.value.find((p) => !p.subscribed && p.creatorId === uid) ?? ncmPlaylists.value[0] ?? null;
+});
+const createdPlaylists = computed(() => {
+  const uid = ncmProfile.value?.userId;
+  const likedId = likedPlaylist.value?.id;
+  return ncmPlaylists.value.filter((p) => !p.subscribed && p.creatorId === uid && p.id !== likedId);
+});
+const subscribedPlaylists = computed(() =>
+  ncmPlaylists.value.filter((p) => p.subscribed || p.creatorId !== ncmProfile.value?.userId),
+);
 
 // 歌词手动滑动 3.5 秒自动回弹
 const showReturnToCurrent = ref(false);
@@ -429,6 +484,17 @@ const mergeAuxLrc = (
   }
 };
 
+/** 保存当前歌词快照用于回滚 */
+const pushLyricRollbackSnapshot = (): void => {
+  lyricRollbackStack.value.push({
+    lines: lyricLines.value,
+    sourceLabel: lyricSourceLabel.value,
+  });
+  if (lyricRollbackStack.value.length > 8) {
+    lyricRollbackStack.value.shift();
+  }
+};
+
 /** 统一解析多种歌词格式 */
 const applyRawLyric = (
   raw: string,
@@ -436,6 +502,7 @@ const applyRawLyric = (
   hintedFormat?: string,
   trans?: string,
   roma?: string,
+  options?: { saveHistory?: boolean; asOriginal?: boolean },
 ): boolean => {
   const trimmed = raw?.trim();
   if (!trimmed) return false;
@@ -446,10 +513,15 @@ const applyRawLyric = (
     if (lines.length === 0) return false;
     mergeAuxLrc(lines, trans, "translatedLyric");
     mergeAuxLrc(lines, roma, "romanLyric");
+    if (options?.saveHistory) pushLyricRollbackSnapshot();
     clearLyricReturnTimer();
     showReturnToCurrent.value = false;
+    const sourceLabel = `${label}${hasWordTiming(lines) ? " · 逐字" : ""}`;
     lyricLines.value = lines;
-    lyricSourceLabel.value = `${label}${hasWordTiming(lines) ? " · 逐字" : ""}`;
+    lyricSourceLabel.value = sourceLabel;
+    if (options?.asOriginal) {
+      originalLyricSnapshot.value = { lines, sourceLabel };
+    }
     amllRef.value?.setCurrentTime(getCurrentTime(), true);
     return true;
   } catch (err) {
@@ -467,6 +539,9 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
 
   lyricLines.value = [];
   lyricSourceLabel.value = "";
+  originalLyricSnapshot.value = null;
+  lyricRollbackStack.value = [];
+  lyricCandidates.value = [];
   clearLyricReturnTimer();
   showReturnToCurrent.value = false;
 
@@ -498,7 +573,9 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
   }
   candidates.sort((a, b) => b.score - a.score);
   for (const c of candidates) {
-    if (applyRawLyric(c.content, c.label, c.format || undefined)) return;
+    if (applyRawLyric(c.content, c.label, c.format || undefined, undefined, undefined, { asOriginal: true })) {
+      return;
+    }
   }
 
   if (item && (item.source === "ncm" || item.source === "qm" || item.source === "kg")) {
@@ -506,7 +583,9 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
     const online = await fetchOnlineLyric(item).catch(() => null);
     matchingLyric.value = false;
     if (trackKey === lastLyricTrackKey && online) {
-      applyRawLyric(online.content, online.label, online.format, online.trans, online.roma);
+      applyRawLyric(online.content, online.label, online.format, online.trans, online.roma, {
+        asOriginal: true,
+      });
     }
     return;
   }
@@ -516,25 +595,174 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
     const matched = await matchBestOnlineLyric(meta.title, meta.artist || "", meta.duration || 0).catch(() => null);
     matchingLyric.value = false;
     if (trackKey === lastLyricTrackKey && matched) {
-      applyRawLyric(matched.content, matched.label, matched.format, matched.trans, matched.roma);
+      applyRawLyric(matched.content, matched.label, matched.format, matched.trans, matched.roma, {
+        asOriginal: true,
+      });
     }
   }
 };
 
-const manualMatchOnlineLyric = async (): Promise<void> => {
-  if (!hasTrack.value) return;
-  matchingLyric.value = true;
+/** 检索在线歌词候选列表 */
+const searchCandidatesForLyric = async (): Promise<void> => {
+  const kw = lyricSearchQuery.value.trim();
+  if (!kw) return;
+  searchingLyricCandidates.value = true;
+  try {
+    lyricCandidates.value = await searchLyricCandidates(kw);
+  } catch {
+    showToast("检索歌词候选失败");
+  } finally {
+    searchingLyricCandidates.value = false;
+  }
+};
+
+/** 打开歌词匹配与回滚抽屉 */
+const openLyricSheet = (): void => {
+  activeDrawer.value = "lyric";
+  if (hasTrack.value) {
+    const suggested = [title.value, rawArtist.value === "未知歌手" ? "" : rawArtist.value]
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+    if (suggested && lyricSearchQuery.value !== suggested) {
+      lyricSearchQuery.value = suggested;
+      lyricCandidates.value = [];
+    }
+    if (lyricCandidates.value.length === 0 && lyricSearchQuery.value.trim()) {
+      void searchCandidatesForLyric();
+    }
+  }
+};
+
+/** 应用选中的在线歌词候选（保留原歌词与历史栈支持随时回滚） */
+const applyLyricCandidate = async (cand: LyricCandidate): Promise<void> => {
+  applyingCandidateId.value = cand.id;
+  try {
+    const online = await fetchOnlineLyric(cand.item);
+    if (!online) {
+      showToast("该候选曲目暂无可用歌词");
+      return;
+    }
+    if (
+      applyRawLyric(online.content, online.label, online.format, online.trans, online.roma, {
+        saveHistory: true,
+      })
+    ) {
+      playerCenterMode.value = "lyric";
+      activeDrawer.value = "none";
+      showToast(`已切换为 ${online.label}（可在菜单回滚）`);
+    } else {
+      showToast("解析候选歌词失败");
+    }
+  } catch {
+    showToast("获取候选歌词失败");
+  } finally {
+    applyingCandidateId.value = "";
+  }
+};
+
+/** 回滚到上一版歌词 */
+const rollbackPreviousLyric = (): void => {
+  const prev = lyricRollbackStack.value.pop();
+  if (!prev) return;
+  clearLyricReturnTimer();
+  showReturnToCurrent.value = false;
+  lyricLines.value = prev.lines;
+  lyricSourceLabel.value = prev.sourceLabel;
+  amllRef.value?.setCurrentTime(getCurrentTime(), true);
+  showToast(prev.sourceLabel ? `已回滚到 ${prev.sourceLabel}` : "已回滚为无歌词");
+};
+
+/** 一键恢复当前歌曲最初的原始歌词 */
+const restoreOriginalLyric = (): void => {
+  const orig = originalLyricSnapshot.value;
+  if (!orig) return;
+  lyricRollbackStack.value = [];
+  clearLyricReturnTimer();
+  showReturnToCurrent.value = false;
+  lyricLines.value = orig.lines;
+  lyricSourceLabel.value = orig.sourceLabel;
+  amllRef.value?.setCurrentTime(getCurrentTime(), true);
+  showToast(`已恢复原歌词（${orig.sourceLabel}）`);
+};
+
+/** 加载已登录 NCM 账号信息与用户歌单 */
+const loadNcmAccountData = async (): Promise<void> => {
+  loadingAccount.value = true;
+  try {
+    const profile = await fetchNcmAccount();
+    if (!profile) {
+      ncmProfile.value = null;
+      ncmPlaylists.value = [];
+      return;
+    }
+    ncmLoggedIn.value = true;
+    ncmProfile.value = profile;
+    ncmPlaylists.value = await fetchNcmUserPlaylists(profile.userId);
+  } catch {
+    showToast("拉取 NCM 账号信息失败");
+  } finally {
+    loadingAccount.value = false;
+  }
+};
+
+const openNcmWebLogin = (): void => {
+  getAndroidBridge()?.openNcmLogin();
+};
+
+const submitManualNcmCookie = (): void => {
+  const raw = cookieInput.value.trim();
+  if (!raw) return;
+  const normalized = raw.includes("MUSIC_U=") ? raw : `MUSIC_U=${raw}`;
+  getAndroidBridge()?.setNcmCookie(normalized);
+  cookieInput.value = "";
   activeDrawer.value = "none";
-  const matched = await matchBestOnlineLyric(
-    title.value,
-    rawArtist.value || artist.value,
-    durationMs.value / 1000,
-  ).catch(() => null);
-  matchingLyric.value = false;
-  if (matched && applyRawLyric(matched.content, matched.label, matched.format, matched.trans, matched.roma)) {
-    showToast(`已匹配 ${matched.label} 歌词`);
-  } else {
-    showToast("未找到合适的在线歌词");
+};
+
+const handleLogoutNcm = (): void => {
+  getAndroidBridge()?.logoutNcm();
+  ncmLoggedIn.value = false;
+  ncmProfile.value = null;
+  ncmPlaylists.value = [];
+  accountPlaylist.value = null;
+  accountPlaylistTracks.value = [];
+  showToast("已退出 NCM 登录");
+};
+
+const openAccountPlaylist = async (pl: NcmUserPlaylist): Promise<void> => {
+  accountPlaylist.value = {
+    id: pl.id,
+    name: pl.name,
+    subtitle: pl.subscribed ? "收藏的歌单" : "创建的歌单",
+    coverUrl: pl.coverUrl,
+  };
+  accountPlaylistTracks.value = [];
+  loadingAccountTracks.value = true;
+  try {
+    accountPlaylistTracks.value = await fetchNcmPlaylistTracks(pl.id);
+  } catch {
+    showToast("加载歌单曲目失败");
+  } finally {
+    loadingAccountTracks.value = false;
+  }
+};
+
+const openDailyRecommend = async (): Promise<void> => {
+  accountPlaylist.value = {
+    id: "daily",
+    name: "每日推荐",
+    subtitle: "根据你的听歌口味每日更新",
+    coverUrl: likedPlaylist.value?.coverUrl || "",
+    isDaily: true,
+  };
+  accountPlaylistTracks.value = [];
+  loadingAccountTracks.value = true;
+  try {
+    accountPlaylistTracks.value = await fetchNcmDailySongs();
+  } catch {
+    showToast("加载每日推荐失败");
+  } finally {
+    loadingAccountTracks.value = false;
   }
 };
 
@@ -784,6 +1012,9 @@ const browseCategory = (keyword: string): void => {
 
 watch(activeTab, (tab) => {
   if (tab === "discover") void loadPlaylists();
+  if (tab === "account" && ncmLoggedIn.value && !ncmProfile.value && !loadingAccount.value) {
+    void loadNcmAccountData();
+  }
 });
 
 watch(playerExpanded, () => {
@@ -811,10 +1042,11 @@ const handleLoadUrl = (): void => {
 };
 
 const handlePasteLyric = (): void => {
-  if (applyRawLyric(pasteLyricInput.value, "手动粘贴")) {
+  if (applyRawLyric(pasteLyricInput.value, "手动粘贴", undefined, undefined, undefined, { saveHistory: true })) {
     pasteLyricInput.value = "";
+    playerCenterMode.value = "lyric";
     activeDrawer.value = "none";
-    showToast("歌词已应用");
+    showToast("歌词已应用（可在菜单回滚）");
   } else {
     showToast("无法识别粘贴的歌词格式");
   }
@@ -936,6 +1168,16 @@ const handleBackPressed = (): boolean => {
     playerExpanded.value = false;
     return true;
   }
+  if (activeTab.value === "account") {
+    if (showSettingsPage.value) {
+      showSettingsPage.value = false;
+      return true;
+    }
+    if (accountPlaylist.value) {
+      accountPlaylist.value = null;
+      return true;
+    }
+  }
   if (activeTab.value === "discover" && activePlaylist.value) {
     activePlaylist.value = null;
     return true;
@@ -983,8 +1225,9 @@ onMounted(() => {
     showToast(`已扫描 ${list.length} 首本地歌曲`);
   };
   window.__SPLAYER_LYRIC__ = (content: string, fileName: string) => {
-    if (applyRawLyric(content, fileName || "外置歌词")) {
-      showToast(`已加载歌词：${fileName}`);
+    if (applyRawLyric(content, fileName || "外置歌词", undefined, undefined, undefined, { saveHistory: true })) {
+      playerCenterMode.value = "lyric";
+      showToast(`已加载歌词：${fileName}（可回滚）`);
     } else {
       showToast(`无法解析歌词文件: ${fileName}`);
     }
@@ -995,6 +1238,17 @@ onMounted(() => {
     showToast(msg);
   };
   window.__SPLAYER_STATE__ = (payload: NativePlaybackState) => applyPlaybackState(payload);
+  window.__SPLAYER_NCM_AUTH__ = (cookie: string) => {
+    if (cookie.includes("MUSIC_U=")) {
+      ncmLoggedIn.value = true;
+      showToast("NCM 登录成功，正在同步歌单…");
+      void loadNcmAccountData();
+    } else {
+      ncmLoggedIn.value = false;
+      ncmProfile.value = null;
+      ncmPlaylists.value = [];
+    }
+  };
 
   const rawInit = getAndroidBridge()?.getInitialState();
   if (rawInit) {
@@ -1003,6 +1257,7 @@ onMounted(() => {
         safeTop?: number;
         safeBottom?: number;
         hasAudioPermission?: boolean;
+        ncmLoggedIn?: boolean;
         track?: NativeTrackMeta | null;
         queue?: NativeQueueState | null;
         state?: NativePlaybackState | null;
@@ -1011,6 +1266,10 @@ onMounted(() => {
       if (typeof parsed.safeBottom === "number") safeBottom.value = parsed.safeBottom;
       if (typeof parsed.hasAudioPermission === "boolean") {
         hasAudioPermission.value = parsed.hasAudioPermission;
+      }
+      if (parsed.ncmLoggedIn) {
+        ncmLoggedIn.value = true;
+        void loadNcmAccountData();
       }
       if (parsed.queue) applyQueueState(parsed.queue);
       if (parsed.track) applyTrackMeta(parsed.track);
@@ -1040,6 +1299,7 @@ onUnmounted(() => {
   delete window.__SPLAYER_LYRIC__;
   delete window.__SPLAYER_ERROR__;
   delete window.__SPLAYER_STATE__;
+  delete window.__SPLAYER_NCM_AUTH__;
 });
 </script>
 
@@ -1507,110 +1767,313 @@ onUnmounted(() => {
         </div>
       </section>
 
-      <!-- ==================== Tab 4: 设置（iOS Grouped Inset Table） ==================== -->
+      <!-- ==================== Tab 4: 我的（NCM 账号 + 喜欢 + 歌单 + 设置入口） ==================== -->
       <section v-else class="am-page">
-        <div class="am-top-spacer-lg" />
-        <h1 class="am-large-title">设置</h1>
+        <!-- 二级页面：设置 -->
+        <template v-if="showSettingsPage">
+          <div class="am-nav-bar">
+            <button class="am-nav-back" @click="showSettingsPage = false">
+              <MobileIcon name="back" :size="20" />
+              <span>我的</span>
+            </button>
+          </div>
+          <h1 class="am-large-title sub">设置</h1>
 
-        <div class="am-group-label">渲染与功耗</div>
-        <div class="am-inset-group">
-          <div class="am-group-pad">
-            <div class="am-segmented inside">
-              <button
-                class="am-seg-item"
-                :class="{ active: powerMode === 'eco' }"
-                @click="applyPowerMode('eco')"
-              >
-                省电
-              </button>
-              <button
-                class="am-seg-item"
-                :class="{ active: powerMode === 'balanced' }"
-                @click="applyPowerMode('balanced')"
-              >
-                均衡
-              </button>
-              <button
-                class="am-seg-item"
-                :class="{ active: powerMode === 'vivid' }"
-                @click="applyPowerMode('vivid')"
-              >
-                流畅
-              </button>
+          <div class="am-group-label">渲染与功耗</div>
+          <div class="am-inset-group">
+            <div class="am-group-pad">
+              <div class="am-segmented inside">
+                <button
+                  class="am-seg-item"
+                  :class="{ active: powerMode === 'eco' }"
+                  @click="applyPowerMode('eco')"
+                >
+                  省电
+                </button>
+                <button
+                  class="am-seg-item"
+                  :class="{ active: powerMode === 'balanced' }"
+                  @click="applyPowerMode('balanced')"
+                >
+                  均衡
+                </button>
+                <button
+                  class="am-seg-item"
+                  :class="{ active: powerMode === 'vivid' }"
+                  @click="applyPowerMode('vivid')"
+                >
+                  流畅
+                </button>
+              </div>
+            </div>
+            <div class="am-table-row" @click="toggleSpectrum">
+              <span class="am-table-label">底部频谱可视化</span>
+              <span class="ios-switch" :class="{ on: showSpectrum }" />
+            </div>
+            <div class="am-table-row" @click="settings.lyric.useAMSpring = !settings.lyric.useAMSpring">
+              <span class="am-table-label">AMLL 弹簧动画</span>
+              <span class="ios-switch" :class="{ on: settings.lyric.useAMSpring }" />
+            </div>
+            <div class="am-table-row last" @click="enableLyricBlur = !enableLyricBlur">
+              <span class="am-table-label">歌词景深模糊</span>
+              <span class="ios-switch" :class="{ on: enableLyricBlur }" />
             </div>
           </div>
-          <div class="am-table-row" @click="toggleSpectrum">
-            <span class="am-table-label">底部频谱可视化</span>
-            <span class="ios-switch" :class="{ on: showSpectrum }" />
-          </div>
-          <div class="am-table-row" @click="settings.lyric.useAMSpring = !settings.lyric.useAMSpring">
-            <span class="am-table-label">AMLL 弹簧动画</span>
-            <span class="ios-switch" :class="{ on: settings.lyric.useAMSpring }" />
-          </div>
-          <div class="am-table-row last" @click="enableLyricBlur = !enableLyricBlur">
-            <span class="am-table-label">歌词景深模糊</span>
-            <span class="ios-switch" :class="{ on: enableLyricBlur }" />
-          </div>
-        </div>
-        <p class="am-group-footer">省电模式停用动态背景与 FFT 频谱，显著降低发热与耗电</p>
+          <p class="am-group-footer">省电模式停用动态背景与 FFT 频谱，显著降低发热与耗电</p>
 
-        <div class="am-group-label">Rust 音频引擎</div>
-        <div class="am-inset-group">
-          <div class="am-table-row" @click="toggleNormalization">
-            <span class="am-table-label">音量均衡</span>
-            <span class="ios-switch" :class="{ on: normalizationEnabled }" />
+          <div class="am-group-label">Rust 音频引擎</div>
+          <div class="am-inset-group">
+            <div class="am-table-row" @click="toggleNormalization">
+              <span class="am-table-label">音量均衡</span>
+              <span class="ios-switch" :class="{ on: normalizationEnabled }" />
+            </div>
+            <div class="am-table-row" @click="toggleEq">
+              <span class="am-table-label">均衡器</span>
+              <span class="ios-switch" :class="{ on: eqEnabled }" />
+            </div>
+            <div class="am-group-pad">
+              <div class="am-preset-strip">
+                <button
+                  v-for="preset in EQ_PRESETS"
+                  :key="preset.name"
+                  class="am-preset-pill"
+                  @click="applyEqPreset(preset.gains)"
+                >
+                  {{ preset.name }}
+                </button>
+              </div>
+            </div>
+            <div class="am-slider-row">
+              <div class="am-slider-head">
+                <span>播放倍速</span>
+                <span class="am-slider-val">{{ speed.toFixed(2) }}×</span>
+              </div>
+              <input type="range" class="ios-range" min="0.5" max="2" step="0.05" :value="speed" @input="updateSpeed" />
+            </div>
+            <div class="am-slider-row last">
+              <div class="am-slider-head">
+                <span>音高变调</span>
+                <span class="am-slider-val">{{ pitch > 0 ? `+${pitch}` : pitch }} 半音</span>
+              </div>
+              <input type="range" class="ios-range" min="-12" max="12" step="1" :value="pitch" @input="updatePitch" />
+            </div>
           </div>
-          <div class="am-table-row" @click="toggleEq">
-            <span class="am-table-label">均衡器</span>
-            <span class="ios-switch" :class="{ on: eqEnabled }" />
+
+          <div class="am-group-label">资料库与工具</div>
+          <div class="am-inset-group">
+            <button class="am-table-row btn" @click="triggerScan">
+              <span class="am-table-label red">重新扫描本地音乐</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </button>
+            <button class="am-table-row btn" @click="handlePickAudio">
+              <span class="am-table-label">导入单个音频文件</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </button>
+            <button class="am-table-row btn" @click="activeDrawer = 'url'">
+              <span class="am-table-label">播放网络直链</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </button>
+            <button class="am-table-row btn last" @click="openLyricSheet">
+              <span class="am-table-label">歌词匹配与管理</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </button>
           </div>
-          <div class="am-group-pad">
-            <div class="am-preset-strip">
-              <button
-                v-for="preset in EQ_PRESETS"
-                :key="preset.name"
-                class="am-preset-pill"
-                @click="applyEqPreset(preset.gains)"
-              >
-                {{ preset.name }}
+        </template>
+
+        <!-- 二级页面：我的歌单 / 每日推荐详情 -->
+        <template v-else-if="accountPlaylist">
+          <div class="am-playlist-backdrop">
+            <img v-if="accountPlaylist.coverUrl" :src="accountPlaylist.coverUrl" alt="" />
+            <div class="am-playlist-backdrop-fade" />
+          </div>
+
+          <div class="am-nav-bar relative">
+            <button class="am-nav-back" @click="accountPlaylist = null">
+              <MobileIcon name="back" :size="20" />
+              <span>我的</span>
+            </button>
+          </div>
+
+          <div class="am-hero relative">
+            <div class="am-hero-art-wrap">
+              <img v-if="accountPlaylist.coverUrl && !accountPlaylist.isDaily" :src="accountPlaylist.coverUrl" alt="" class="am-hero-art" />
+              <div v-else class="am-hero-art daily-hero-tile">
+                <span class="daily-day">{{ new Date().getDate() }}</span>
+                <span class="daily-cap">每日推荐</span>
+              </div>
+            </div>
+            <h2 class="am-hero-title">{{ accountPlaylist.name }}</h2>
+            <p class="am-hero-subtitle">{{ accountPlaylist.subtitle }}</p>
+            <p v-if="accountPlaylistTracks.length > 0" class="am-hero-meta">
+              {{ accountPlaylistTracks.length }} 首歌曲
+            </p>
+            <div v-if="accountPlaylistTracks.length > 0" class="am-action-pair">
+              <button class="am-tint-btn" @click="playTrackList(accountPlaylistTracks, 0)">
+                <MobileIcon name="play" :size="16" />
+                <span>播放</span>
+              </button>
+              <button class="am-tint-btn" @click="playShuffledList(accountPlaylistTracks)">
+                <MobileIcon name="shuffle" :size="16" />
+                <span>随机</span>
               </button>
             </div>
           </div>
-          <div class="am-slider-row">
-            <div class="am-slider-head">
-              <span>播放倍速</span>
-              <span class="am-slider-val">{{ speed.toFixed(2) }}×</span>
-            </div>
-            <input type="range" class="ios-range" min="0.5" max="2" step="0.05" :value="speed" @input="updateSpeed" />
-          </div>
-          <div class="am-slider-row last">
-            <div class="am-slider-head">
-              <span>音高变调</span>
-              <span class="am-slider-val">{{ pitch > 0 ? `+${pitch}` : pitch }} 半音</span>
-            </div>
-            <input type="range" class="ios-range" min="-12" max="12" step="1" :value="pitch" @input="updatePitch" />
-          </div>
-        </div>
 
-        <div class="am-group-label">资料库与工具</div>
-        <div class="am-inset-group">
-          <button class="am-table-row btn" @click="triggerScan">
-            <span class="am-table-label red">重新扫描本地音乐</span>
-            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-          </button>
-          <button class="am-table-row btn" @click="handlePickAudio">
-            <span class="am-table-label">导入单个音频文件</span>
-            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-          </button>
-          <button class="am-table-row btn" @click="activeDrawer = 'url'">
-            <span class="am-table-label">播放网络直链</span>
-            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-          </button>
-          <button class="am-table-row btn last" @click="activeDrawer = 'lyric'">
-            <span class="am-table-label">歌词管理与导入</span>
-            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-          </button>
-        </div>
+          <div v-if="loadingAccountTracks" class="am-status-note relative">正在加载曲目…</div>
+          <div v-else class="am-list relative">
+            <div
+              v-for="(item, idx) in accountPlaylistTracks"
+              :key="item.id"
+              class="am-track-row"
+              :class="{ current: currentQueueItem?.id === item.id }"
+              @click="playTrackList(accountPlaylistTracks, idx)"
+            >
+              <div class="am-row-art">
+                <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
+                <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
+              </div>
+              <div class="am-track-body">
+                <div class="am-track-title">{{ item.title }}</div>
+                <div class="am-track-sub">{{ item.artist }}</div>
+              </div>
+              <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
+                <MobileIcon name="plus" :size="17" />
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- 一级首页：我的账号 -->
+        <template v-else>
+          <header class="am-top-bar">
+            <div class="am-top-spacer" />
+            <div class="am-top-actions">
+              <button
+                v-if="ncmLoggedIn"
+                class="am-icon-red-btn"
+                :class="{ spinning: loadingAccount }"
+                title="刷新"
+                @click="loadNcmAccountData"
+              >
+                <MobileIcon name="refresh" :size="20" />
+              </button>
+              <button class="am-icon-red-btn" title="设置" @click="showSettingsPage = true">
+                <MobileIcon name="settings" :size="21" />
+              </button>
+            </div>
+          </header>
+          <h1 class="am-large-title">我的</h1>
+
+          <!-- 未登录态 -->
+          <div v-if="!ncmLoggedIn" class="am-onboard">
+            <div class="am-ncm-badge">NCM</div>
+            <h2 class="am-onboard-title">登录你的 NCM 账号</h2>
+            <p class="am-onboard-desc">同步我喜欢的音乐、每日推荐与个人歌单，并自动使用高音质播放直链</p>
+            <button class="am-solid-btn" @click="openNcmWebLogin">网页登录 NCM</button>
+            <button class="am-link-btn" @click="activeDrawer = 'cookie'">粘贴 Cookie 登录</button>
+          </div>
+
+          <!-- 已登录态 -->
+          <template v-else>
+            <div v-if="ncmProfile" class="am-profile-card">
+              <img :src="ncmProfile.avatarUrl" alt="" class="am-profile-avatar" />
+              <div class="am-profile-meta">
+                <div class="am-profile-name">{{ ncmProfile.nickname }}</div>
+                <div class="am-profile-sub">
+                  <span>NCM 账号</span>
+                  <span v-if="ncmProfile.vipType > 0" class="am-vip-tag">VIP</span>
+                </div>
+              </div>
+            </div>
+            <div v-else-if="loadingAccount" class="am-status-note">正在同步账号数据…</div>
+
+            <!-- 每日推荐 & 我喜欢的音乐 双卡片 -->
+            <div class="am-account-shortcuts">
+              <button class="am-shortcut-card daily" @click="openDailyRecommend">
+                <span class="am-shortcut-date">{{ new Date().getDate() }}</span>
+                <div class="am-shortcut-info">
+                  <div class="am-shortcut-title">每日推荐</div>
+                  <div class="am-shortcut-sub">为你精选 30 首</div>
+                </div>
+              </button>
+
+              <button
+                v-if="likedPlaylist"
+                class="am-shortcut-card liked"
+                @click="openAccountPlaylist(likedPlaylist)"
+              >
+                <span class="am-shortcut-heart">
+                  <MobileIcon name="heart" :size="26" />
+                </span>
+                <div class="am-shortcut-info">
+                  <div class="am-shortcut-title">我喜欢的音乐</div>
+                  <div class="am-shortcut-sub">{{ likedPlaylist.trackCount }} 首歌曲</div>
+                </div>
+              </button>
+            </div>
+
+            <!-- 创建的歌单 -->
+            <template v-if="createdPlaylists.length > 0">
+              <div class="am-section-head">
+                <h2 class="am-section-title">创建的歌单</h2>
+              </div>
+              <div class="am-list">
+                <div
+                  v-for="pl in createdPlaylists"
+                  :key="pl.id"
+                  class="am-track-row"
+                  @click="openAccountPlaylist(pl)"
+                >
+                  <div class="am-row-art">
+                    <img v-if="pl.coverUrl" :src="pl.coverUrl" loading="lazy" alt="" />
+                    <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
+                  </div>
+                  <div class="am-track-body">
+                    <div class="am-track-title">{{ pl.name }}</div>
+                    <div class="am-track-sub">{{ pl.trackCount }} 首歌曲</div>
+                  </div>
+                  <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+                </div>
+              </div>
+            </template>
+
+            <!-- 收藏的歌单 -->
+            <template v-if="subscribedPlaylists.length > 0">
+              <div class="am-section-head">
+                <h2 class="am-section-title">收藏的歌单</h2>
+              </div>
+              <div class="am-list">
+                <div
+                  v-for="pl in subscribedPlaylists"
+                  :key="pl.id"
+                  class="am-track-row"
+                  @click="openAccountPlaylist(pl)"
+                >
+                  <div class="am-row-art">
+                    <img v-if="pl.coverUrl" :src="pl.coverUrl" loading="lazy" alt="" />
+                    <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
+                  </div>
+                  <div class="am-track-body">
+                    <div class="am-track-title">{{ pl.name }}</div>
+                    <div class="am-track-sub">{{ pl.trackCount }} 首歌曲</div>
+                  </div>
+                  <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+                </div>
+              </div>
+            </template>
+
+            <div class="am-group-label">账号操作</div>
+            <div class="am-inset-group">
+              <button class="am-table-row btn" @click="activeDrawer = 'cookie'">
+                <span class="am-table-label">更新 NCM Cookie</span>
+                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+              </button>
+              <button class="am-table-row btn last" @click="handleLogoutNcm">
+                <span class="am-table-label red">退出登录</span>
+              </button>
+            </div>
+          </template>
+        </template>
       </section>
     </div>
 
@@ -1646,7 +2109,7 @@ onUnmounted(() => {
           { key: 'discover', label: '发现', icon: 'discover' },
           { key: 'library', label: '资料库', icon: 'library' },
           { key: 'search', label: '搜索', icon: 'search' },
-          { key: 'settings', label: '设置', icon: 'settings' },
+          { key: 'account', label: '我的', icon: 'user' },
         ] as const)"
         :key="tab.key"
         class="am-tab-item"
@@ -1765,8 +2228,7 @@ onUnmounted(() => {
                 {{ matchingLyric ? "正在匹配逐字歌词…" : "暂无歌词" }}
               </div>
               <div class="am-np-empty-actions">
-                <button class="am-np-ghost-btn" @click="manualMatchOnlineLyric">在线匹配歌词</button>
-                <button class="am-np-ghost-btn" @click="activeDrawer = 'lyric'">导入或粘贴</button>
+                <button class="am-np-ghost-btn" @click="openLyricSheet">选择在线歌词</button>
               </div>
             </div>
 
@@ -1823,23 +2285,39 @@ onUnmounted(() => {
               </button>
             </div>
 
-            <!-- 底部 3 图标工具栏：歌词 / 音效 / 待播清单 -->
+            <!-- 底部 5 图标工具栏：随机 / 歌词 / 音效 / 循环 / 待播清单 -->
             <div class="am-np-footer">
+              <button
+                class="am-np-tool"
+                :class="{ 'mode-on': shuffleMode === 'on' }"
+                title="随机播放"
+                @click="toggleShuffleMode"
+              >
+                <MobileIcon name="shuffle" :size="19" />
+              </button>
               <button
                 class="am-np-tool"
                 :class="{ active: playerCenterMode === 'lyric' }"
                 title="歌词"
                 @click="playerCenterMode = playerCenterMode === 'lyric' ? 'cover' : 'lyric'"
               >
-                <MobileIcon name="lyrics" :size="20" />
+                <MobileIcon name="lyrics" :size="19" />
               </button>
               <button
                 class="am-np-tool"
-                :class="{ active: eqEnabled || normalizationEnabled }"
+                :class="{ 'mode-on': eqEnabled || normalizationEnabled }"
                 title="音效与功耗"
                 @click="activeDrawer = 'dsp'"
               >
-                <MobileIcon name="eq" :size="20" />
+                <MobileIcon name="eq" :size="19" />
+              </button>
+              <button
+                class="am-np-tool"
+                :class="{ 'mode-on': repeatMode !== 'off' }"
+                title="循环模式"
+                @click="cycleRepeatMode"
+              >
+                <MobileIcon :name="repeatMode === 'one' ? 'repeat-one' : 'repeat'" :size="19" />
               </button>
               <button
                 class="am-np-tool"
@@ -1847,7 +2325,7 @@ onUnmounted(() => {
                 title="待播清单"
                 @click="activeDrawer = 'queue'"
               >
-                <MobileIcon name="queue" :size="20" />
+                <MobileIcon name="queue" :size="19" />
               </button>
             </div>
           </footer>
@@ -1858,7 +2336,7 @@ onUnmounted(() => {
     <!-- 弹层遮罩 -->
     <div v-if="activeDrawer !== 'none'" class="am-backdrop" @click="activeDrawer = 'none'" />
 
-    <!-- 待播清单抽屉（内含随机 / 循环模式切换，保持主播放页极简） -->
+    <!-- 待播清单抽屉 -->
     <section
       v-if="activeDrawer === 'queue'"
       class="am-sheet scrollable"
@@ -1870,25 +2348,7 @@ onUnmounted(() => {
           <h3 class="am-sheet-title">待播清单</h3>
           <p class="am-sheet-sub">{{ queueItems.length }} 首歌曲</p>
         </div>
-        <div class="am-queue-modes">
-          <button
-            class="am-mode-pill"
-            :class="{ active: shuffleMode === 'on' }"
-            title="随机播放"
-            @click="toggleShuffleMode"
-          >
-            <MobileIcon name="shuffle" :size="17" />
-          </button>
-          <button
-            class="am-mode-pill"
-            :class="{ active: repeatMode !== 'off' }"
-            title="循环模式"
-            @click="cycleRepeatMode"
-          >
-            <MobileIcon :name="repeatMode === 'one' ? 'repeat-one' : 'repeat'" :size="17" />
-          </button>
-          <button class="am-text-red-btn" @click="getAndroidBridge()?.clearQueue()">清空</button>
-        </div>
+        <button class="am-text-red-btn" @click="getAndroidBridge()?.clearQueue()">清空</button>
       </div>
       <div v-if="queueItems.length === 0" class="am-status-note">队列为空</div>
       <div
@@ -1912,7 +2372,7 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <!-- 更多菜单抽屉 -->
+    <!-- 更多菜单抽屉（仅保留播放页内高频有效项） -->
     <section
       v-if="activeDrawer === 'more'"
       class="am-sheet"
@@ -1930,67 +2390,133 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="am-inset-group compact">
-        <button class="am-table-row btn" @click="toggleShuffleMode">
-          <span class="am-table-label">随机播放</span>
-          <span class="am-table-val">{{ shuffleMode === "on" ? "开启" : "关闭" }}</span>
-        </button>
-        <button class="am-table-row btn" @click="cycleRepeatMode">
-          <span class="am-table-label">循环模式</span>
-          <span class="am-table-val">
-            {{ repeatMode === "list" ? "列表循环" : repeatMode === "one" ? "单曲循环" : "播完停止" }}
-          </span>
-        </button>
-        <button class="am-table-row btn" @click="manualMatchOnlineLyric">
-          <span class="am-table-label">在线匹配逐字歌词</span>
+        <button class="am-table-row btn" @click="openLyricSheet">
+          <span class="am-table-label">歌词与在线匹配</span>
           <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
         </button>
-        <button class="am-table-row btn" @click="activeDrawer = 'lyric'">
-          <span class="am-table-label">导入或粘贴歌词</span>
-          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+        <button
+          v-if="canRestoreOriginalLyric"
+          class="am-table-row btn"
+          @click="restoreOriginalLyric(); activeDrawer = 'none'"
+        >
+          <span class="am-table-label red">恢复原歌词</span>
+          <MobileIcon name="undo" :size="17" class="am-chevron red" />
         </button>
         <button class="am-table-row btn" @click="activeDrawer = 'dsp'">
-          <span class="am-table-label">音效与功耗设置</span>
+          <span class="am-table-label">音效与功耗</span>
           <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
         </button>
-        <button class="am-table-row btn" @click="activeDrawer = 'url'">
-          <span class="am-table-label">播放网络直链</span>
-          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-        </button>
-        <button class="am-table-row btn last" @click="handlePickAudio">
-          <span class="am-table-label">选择本地音频文件</span>
+        <button class="am-table-row btn last" @click="activeDrawer = 'queue'">
+          <span class="am-table-label">待播清单</span>
           <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
         </button>
       </div>
     </section>
 
-    <!-- 歌词导入/粘贴抽屉 -->
+    <!-- 歌词候选匹配与回滚抽屉 -->
     <section
       v-if="activeDrawer === 'lyric'"
-      class="am-sheet"
+      class="am-sheet scrollable"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
       <div class="am-sheet-handle" />
-      <h3 class="am-sheet-title spaced">歌词管理</h3>
-      <div class="am-action-pair compact">
-        <button class="am-tint-btn" @click="manualMatchOnlineLyric">在线匹配逐字</button>
-        <button class="am-neutral-btn" @click="handlePickLyric">选择本地文件</button>
+      <div class="am-sheet-head">
+        <div>
+          <h3 class="am-sheet-title">歌词与在线匹配</h3>
+          <p class="am-sheet-sub">当前：{{ lyricSourceLabel || "暂无歌词" }}</p>
+        </div>
       </div>
+
+      <!-- 回滚操作区 -->
+      <div v-if="canRollbackLyric || canRestoreOriginalLyric" class="am-action-pair compact">
+        <button
+          v-if="canRollbackLyric"
+          class="am-neutral-btn sm"
+          @click="rollbackPreviousLyric"
+        >
+          <MobileIcon name="undo" :size="15" />
+          <span>回滚上一版</span>
+        </button>
+        <button
+          v-if="canRestoreOriginalLyric"
+          class="am-tint-btn sm"
+          @click="restoreOriginalLyric"
+        >
+          <span>恢复原歌词</span>
+        </button>
+      </div>
+
+      <!-- 候选搜索框 -->
+      <div class="am-url-row spaced">
+        <input
+          v-model="lyricSearchQuery"
+          type="search"
+          class="am-url-input"
+          placeholder="输入歌名或歌手搜索歌词"
+          @keyup.enter="searchCandidatesForLyric"
+        />
+        <button class="am-solid-btn sm" @click="searchCandidatesForLyric">搜索</button>
+      </div>
+
+      <div v-if="searchingLyricCandidates" class="am-status-note">正在检索 NCM / QM / KG 候选…</div>
+      <div v-else-if="lyricCandidates.length > 0" class="am-cand-list">
+        <div
+          v-for="cand in lyricCandidates"
+          :key="cand.id"
+          class="am-cand-row"
+          @click="applyLyricCandidate(cand)"
+        >
+          <div class="am-track-body">
+            <div class="am-track-title">{{ cand.title }}</div>
+            <div class="am-track-sub">
+              <span class="am-src-tag" :class="cand.source">{{ platformLabel(cand.source) }}</span>
+              {{ cand.artist }}<template v-if="cand.album"> · {{ cand.album }}</template>
+            </div>
+          </div>
+          <span class="am-track-dur">
+            {{ applyingCandidateId === cand.id ? "拉取中" : formatDurationSec(cand.duration) }}
+          </span>
+        </div>
+      </div>
+
       <div class="am-inset-group compact">
         <div class="am-table-row" @click="showTranslation = !showTranslation">
           <span class="am-table-label">显示翻译</span>
           <span class="ios-switch" :class="{ on: showTranslation }" />
         </div>
-        <div class="am-table-row last" @click="showRomanization = !showRomanization">
+        <div class="am-table-row" @click="showRomanization = !showRomanization">
           <span class="am-table-label">显示音译</span>
           <span class="ios-switch" :class="{ on: showRomanization }" />
         </div>
+        <button class="am-table-row btn last" @click="handlePickLyric">
+          <span class="am-table-label">导入本地歌词文件</span>
+          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+        </button>
       </div>
+
       <textarea
         v-model="pasteLyricInput"
         class="am-textarea"
-        placeholder="粘贴 LRC / YRC / QRC / TTML 歌词文本…"
+        placeholder="或直接粘贴 LRC / YRC / QRC / TTML 歌词…"
       />
-      <button class="am-solid-btn full" @click="handlePasteLyric">应用歌词</button>
+      <button class="am-neutral-btn full" @click="handlePasteLyric">应用粘贴的歌词</button>
+    </section>
+
+    <!-- NCM Cookie 手动导入抽屉 -->
+    <section
+      v-if="activeDrawer === 'cookie'"
+      class="am-sheet"
+      :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
+    >
+      <div class="am-sheet-handle" />
+      <h3 class="am-sheet-title spaced">粘贴 NCM Cookie</h3>
+      <p class="am-sheet-note">可直接粘贴完整的 Cookie 字符串，或仅粘贴 MUSIC_U 的值</p>
+      <textarea
+        v-model="cookieInput"
+        class="am-textarea"
+        placeholder="MUSIC_U=..."
+      />
+      <button class="am-solid-btn full" @click="submitManualNcmCookie">保存并同步账号</button>
     </section>
 
     <!-- 直链输入抽屉 -->
@@ -3537,25 +4063,30 @@ button {
   opacity: 0.72;
 }
 
-/* 底部 3 图标工具栏 */
+/* 底部 5 图标工具栏 */
 .am-np-footer {
   display: flex;
   align-items: center;
-  justify-content: space-around;
-  padding: 0 12px 4px;
+  justify-content: space-between;
+  padding: 0 6px 4px;
 }
 
 .am-np-tool {
-  width: 46px;
-  height: 36px;
+  width: 42px;
+  height: 34px;
   border: none;
   border-radius: 10px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.62);
+  color: rgba(255, 255, 255, 0.56);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   transition: background 0.18s ease, color 0.18s ease;
+}
+
+.am-np-tool.mode-on {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .am-np-tool.active {
@@ -3747,5 +4278,233 @@ button {
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
+}
+
+/* ==================== 我的（NCM 账号页） ==================== */
+.am-ncm-badge {
+  width: 68px;
+  height: 68px;
+  border-radius: 18px;
+  background: linear-gradient(135deg, #fa2d48 0%, #c81932 100%);
+  color: #ffffff;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 16px;
+  box-shadow: 0 12px 28px rgba(250, 45, 72, 0.35);
+}
+
+.am-profile-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--am-surface);
+  margin-bottom: 16px;
+}
+
+.am-profile-avatar {
+  width: 56px;
+  height: 56px;
+  border-radius: 999px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--am-surface-2);
+}
+
+.am-profile-meta {
+  min-width: 0;
+}
+
+.am-profile-name {
+  font-size: 19px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.am-profile-sub {
+  margin-top: 3px;
+  font-size: 13px;
+  color: var(--am-label-2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.am-vip-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(250, 45, 72, 0.22);
+  color: #ff6b7f;
+}
+
+.am-account-shortcuts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.am-shortcut-card {
+  border: none;
+  border-radius: 14px;
+  padding: 16px 14px;
+  min-height: 112px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: left;
+  color: #ffffff;
+}
+
+.am-shortcut-card.daily {
+  background: linear-gradient(145deg, #fa2d48 0%, #8e142d 100%);
+}
+
+.am-shortcut-card.liked {
+  background: linear-gradient(145deg, #3c1e3e 0%, #1c1c28 100%);
+}
+
+.am-shortcut-date {
+  font-size: 32px;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.am-shortcut-heart {
+  color: #fa2d48;
+  display: inline-flex;
+}
+
+.am-shortcut-title {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.am-shortcut-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.daily-hero-tile {
+  background: linear-gradient(145deg, #fa2d48 0%, #7d1127 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: #ffffff;
+}
+
+.daily-day {
+  font-size: 72px;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.daily-cap {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  opacity: 0.9;
+}
+
+/* 歌词候选列表与回滚按钮 */
+.am-chevron.red {
+  color: var(--am-red);
+}
+
+.am-url-row.spaced {
+  margin-bottom: 12px;
+}
+
+.am-tint-btn.sm,
+.am-neutral-btn.sm {
+  height: 38px;
+  font-size: 14px;
+  gap: 5px;
+}
+
+.am-neutral-btn.full {
+  width: 100%;
+  height: 44px;
+}
+
+.am-cand-list {
+  margin-bottom: 14px;
+  border-radius: 12px;
+  background: var(--am-surface-2);
+  overflow: hidden;
+}
+
+.am-cand-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  position: relative;
+}
+
+.am-cand-row:active {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.am-cand-row:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 0;
+  bottom: 0;
+  height: 0.5px;
+  background: var(--am-sep);
+}
+
+.am-cand-row .am-track-body {
+  border-bottom: none;
+  padding: 0;
+}
+
+.am-src-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  margin-right: 4px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.am-src-tag.ncm {
+  background: rgba(250, 45, 72, 0.25);
+  color: #ff8e9e;
+}
+
+.am-src-tag.qm {
+  background: rgba(48, 209, 88, 0.22);
+  color: #7ee89c;
+}
+
+.am-src-tag.kg {
+  background: rgba(10, 132, 255, 0.24);
+  color: #7ac0ff;
+}
+
+.am-sheet-note {
+  margin: -6px 0 12px;
+  font-size: 13px;
+  color: var(--am-label-2);
+  line-height: 1.45;
 }
 </style>

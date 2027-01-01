@@ -25,7 +25,9 @@ export type MobileIconName =
   | "refresh"
   | "plus"
   | "close"
-  | "trash";
+  | "trash"
+  | "heart"
+  | "undo";
 
 withDefaults(
   defineProps<{
@@ -265,6 +267,27 @@ withDefaults(
         stroke-width="1.85"
         stroke-linecap="round"
         stroke-linejoin="round"
+      />
+    </template>
+    <template v-else-if="name === 'heart'">
+      <path
+        d="M12 20.2C12 20.2 4.2 15.1 4.2 9.4C4.2 6.8 6.2 4.8 8.7 4.8C10.2 4.8 11.4 5.6 12 6.8C12.6 5.6 13.8 4.8 15.3 4.8C17.8 4.8 19.8 6.8 19.8 9.4C19.8 15.1 12 20.2 12 20.2Z"
+        fill="currentColor"
+      />
+    </template>
+    <template v-else-if="name === 'undo'">
+      <path
+        d="M8.5 7L4 11.5L8.5 16"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+      <path
+        d="M4.5 11.5H14C17.3 11.5 20 14 20 17.2V18"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
       />
     </template>
   </svg>

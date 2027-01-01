@@ -26,7 +26,21 @@ object PlatformHttp {
         0x51, 0x36, 0x31, 0x2d, 0xce.toByte(), 0xd2.toByte(), 0x6e, 0x69
     )
 
-    /** 通用 HTTP 请求（绕过 WebView CORS，支持自定义请求头） */
+    /** 持久化的 NCM 登录 Cookie（由 MainActivity 启动/登录时同步） */
+    @Volatile
+    var ncmCookie: String = ""
+
+    /** 组装 NCM 请求 Cookie（保留原字段并补齐基础客户端标识） */
+    private fun buildNcmCookieHeader(raw: String): String {
+        val base = raw.trim().trimEnd(';')
+        val extras = mutableListOf<String>()
+        if (!base.contains("os=")) extras.add("os=pc")
+        if (!base.contains("appver=")) extras.add("appver=3.1.24.204457")
+        if (!base.contains("__remember_me=")) extras.add("__remember_me=true")
+        return listOf(base, extras.joinToString("; ")).filter { it.isNotBlank() }.joinToString("; ")
+    }
+
+    /** 通用 HTTP 请求（绕过 WebView CORS，支持自定义请求头并自动附加 NCM 登录 Cookie） */
     fun request(
         urlStr: String,
         method: String = "GET",
@@ -44,13 +58,18 @@ object PlatformHttp {
                 readTimeout = timeoutMs
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", WEB_UA)
+                var hasCustomCookie = false
                 if (!headersJson.isNullOrBlank()) {
                     val headers = JSONObject(headersJson)
                     val keys = headers.keys()
                     while (keys.hasNext()) {
                         val k = keys.next()
+                        if (k.equals("Cookie", ignoreCase = true)) hasCustomCookie = true
                         setRequestProperty(k, headers.optString(k))
                     }
+                }
+                if (!hasCustomCookie && url.host.endsWith("music.163.com") && ncmCookie.isNotBlank()) {
+                    setRequestProperty("Cookie", buildNcmCookieHeader(ncmCookie))
                 }
                 if (method.equals("POST", ignoreCase = true) && body != null) {
                     doOutput = true
@@ -78,9 +97,7 @@ object PlatformHttp {
         }
     }
 
-    /**
-     * 解密 QQ 音乐 QRC/LRC 密文（hex → TripleDES ECB → zlib inflate）
-     */
+    /** 解密 QQ 音乐 QRC/LRC 密文（hex → TripleDES ECB → zlib inflate） */
     fun decryptQrc(hexStr: String): String {
         if (hexStr.isBlank()) return ""
         return try {
@@ -97,9 +114,7 @@ object PlatformHttp {
         }
     }
 
-    /**
-     * 解密酷狗 KRC 密文（base64 → 去头 4 字节 → 16 字节循环 XOR → zlib inflate）
-     */
+    /** 解密酷狗 KRC 密文（base64 → 去头 4 字节 → 16 字节循环 XOR → zlib inflate） */
     fun decryptKrc(base64Str: String): String {
         if (base64Str.isBlank()) return ""
         return try {
@@ -115,7 +130,6 @@ object PlatformHttp {
     }
 
     private fun inflateBytes(data: ByteArray): String {
-        // 先尝试标准 zlib，再尝试 raw deflate
         for (nowrap in listOf(false, true)) {
             try {
                 val inflater = Inflater(nowrap)
@@ -138,16 +152,43 @@ object PlatformHttp {
         return if (plain.contains("[") || plain.contains("<")) plain else ""
     }
 
-    /**
-     * 后台直接解析在线平台播放直链（保证息屏自动切歌时无需唤醒 WebView）
-     */
+    /** 后台直接解析在线平台播放直链（保证息屏自动切歌时无需唤醒 WebView） */
     fun resolveOnlinePlayUrl(platform: String, id: String, mid: String = "", hash: String = ""): String? {
         return when (platform.lowercase()) {
-            "ncm" -> "https://music.163.com/song/media/outer/url?id=${id.trim()}.mp3"
+            "ncm" -> resolveNcmPlayUrl(id.trim())
             "qm" -> resolveQmPlayUrl(mid.ifBlank { id })
             "kg" -> resolveKgPlayUrl(hash.ifBlank { id })
             else -> null
         }
+    }
+
+    /** 解析 NCM 播放直链（已登录优先走 v1 高音质接口，未登录或失败回退外链） */
+    private fun resolveNcmPlayUrl(songId: String): String? {
+        if (songId.isBlank()) return null
+        if (ncmCookie.contains("MUSIC_U=")) {
+            val headers = JSONObject().apply {
+                put("Referer", "https://music.163.com/")
+                put("Origin", "https://music.163.com")
+            }.toString()
+            for (level in listOf("exhigh", "standard")) {
+                val encodedIds = URLEncoder.encode("[$songId]", "UTF-8")
+                val apiUrl =
+                    "https://music.163.com/api/song/enhance/player/url/v1?ids=$encodedIds&level=$level&encodeType=flac"
+                val resp = request(apiUrl, "GET", headers)
+                if (!resp.optBoolean("ok")) continue
+                try {
+                    val json = JSONObject(resp.optString("body"))
+                    val item = json.optJSONArray("data")?.optJSONObject(0) ?: continue
+                    val playUrl = item.optString("url")
+                    if (playUrl.startsWith("http")) {
+                        return playUrl.replaceFirst("http://", "https://")
+                    }
+                } catch (_: Exception) {
+                    // 尝试下一档音质
+                }
+            }
+        }
+        return "https://music.163.com/song/media/outer/url?id=$songId.mp3"
     }
 
     private fun resolveQmPlayUrl(songMid: String): String? {

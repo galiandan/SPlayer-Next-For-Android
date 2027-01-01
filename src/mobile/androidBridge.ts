@@ -131,6 +131,10 @@ export interface SPlayerAndroidBridge {
   ): void;
   decryptQrc(hexStr: string): string;
   decryptKrc(base64Str: string): string;
+  openNcmLogin(): void;
+  setNcmCookie(cookie: string): void;
+  getNcmCookie(): string;
+  logoutNcm(): void;
 }
 
 declare global {
@@ -145,6 +149,7 @@ declare global {
     __SPLAYER_ERROR__?: (message: string) => void;
     __SPLAYER_STATE__?: (payload: NativePlaybackState) => void;
     __SPLAYER_HTTP_RESULT__?: (reqId: string, payload: NativeHttpResult) => void;
+    __SPLAYER_NCM_AUTH__?: (cookie: string) => void;
     __SPLAYER_BACK__?: () => boolean;
   }
 }

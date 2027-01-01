@@ -2,6 +2,7 @@ package top.imsyy.splayer.android
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -16,7 +17,10 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.Gravity
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.WebChromeClient
@@ -25,6 +29,9 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -165,6 +172,7 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
+        PlatformHttp.ncmCookie = loadSavedNcmCookie()
         requestNotificationPermissionIfNeeded()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -184,7 +192,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0D12"))
+            setBackgroundColor(Color.BLACK)
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
             overScrollMode = WebView.OVER_SCROLL_NEVER
@@ -443,6 +451,145 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun loadSavedNcmCookie(): String {
+        val prefs = getSharedPreferences("splayer_auth", Context.MODE_PRIVATE)
+        return prefs.getString("ncm_cookie", "") ?: ""
+    }
+
+    private fun saveNcmCookie(raw: String) {
+        val cleaned = raw.trim()
+        PlatformHttp.ncmCookie = cleaned
+        getSharedPreferences("splayer_auth", Context.MODE_PRIVATE)
+            .edit()
+            .putString("ncm_cookie", cleaned)
+            .apply()
+        evalJs("window.__SPLAYER_NCM_AUTH__ && window.__SPLAYER_NCM_AUTH__(${JSONObject.quote(cleaned)});")
+    }
+
+    private fun collectNcmCookies(): String {
+        val cm = CookieManager.getInstance()
+        val parts = linkedMapOf<String, String>()
+        for (domain in listOf("https://music.163.com", "https://y.music.163.com", "https://interface.music.163.com")) {
+            val raw = cm.getCookie(domain) ?: continue
+            for (seg in raw.split(";")) {
+                val pair = seg.trim()
+                val idx = pair.indexOf('=')
+                if (idx > 0) {
+                    val key = pair.substring(0, idx).trim()
+                    val value = pair.substring(idx + 1).trim()
+                    if (key.isNotEmpty()) parts[key] = value
+                }
+            }
+        }
+        return parts.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun openNcmLoginDialog() {
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#111113"))
+        }
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#1C1C1E"))
+            val padH = (12 * resources.displayMetrics.density).toInt()
+            val padTop = ((safeTopDp.coerceAtLeast(10)) * resources.displayMetrics.density).toInt()
+            val padBottom = (10 * resources.displayMetrics.density).toInt()
+            setPadding(padH, padTop, padH, padBottom)
+        }
+
+        val titleView = TextView(this).apply {
+            text = "登录 NCM"
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val checkBtn = Button(this).apply {
+            text = "完成"
+            setTextColor(Color.parseColor("#FA2D48"))
+            setBackgroundColor(Color.TRANSPARENT)
+            isAllCaps = false
+        }
+
+        val closeBtn = Button(this).apply {
+            text = "取消"
+            setTextColor(Color.LTGRAY)
+            setBackgroundColor(Color.TRANSPARENT)
+            isAllCaps = false
+        }
+
+        bar.addView(closeBtn)
+        bar.addView(titleView)
+        bar.addView(checkBtn)
+
+        val loginWebView = WebView(this)
+        var captured = false
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(loginWebView, true)
+
+        val tryCapture: (Boolean) -> Unit = { manual ->
+            if (!captured) {
+                val merged = collectNcmCookies()
+                if (merged.contains("MUSIC_U=")) {
+                    captured = true
+                    saveNcmCookie(merged)
+                    dialog.dismiss()
+                } else if (manual) {
+                    pushError("未检测到登录态（请先完成手机号/验证码登录）")
+                }
+            }
+        }
+
+        val checkRunnable = object : Runnable {
+            override fun run() {
+                if (!captured && dialog.isShowing) {
+                    tryCapture(false)
+                    uiHandler.postDelayed(this, 1200L)
+                }
+            }
+        }
+
+        loginWebView.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.userAgentString =
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    tryCapture(false)
+                }
+            }
+            loadUrl("https://y.music.163.com/m/login")
+        }
+
+        closeBtn.setOnClickListener { dialog.dismiss() }
+        checkBtn.setOnClickListener { tryCapture(true) }
+        dialog.setOnDismissListener {
+            uiHandler.removeCallbacks(checkRunnable)
+            loginWebView.stopLoading()
+            loginWebView.destroy()
+        }
+
+        root.addView(bar)
+        root.addView(loginWebView)
+        dialog.setContentView(root)
+        dialog.show()
+        uiHandler.postDelayed(checkRunnable, 1500L)
+    }
+
     /** 暴露给 WebView 的原生桥接接口 */
     inner class AndroidBridge {
 
@@ -452,6 +599,7 @@ class MainActivity : AppCompatActivity() {
             obj.put("safeTop", safeTopDp)
             obj.put("safeBottom", safeBottomDp)
             obj.put("hasAudioPermission", hasAudioPermission())
+            obj.put("ncmLoggedIn", PlatformHttp.ncmCookie.contains("MUSIC_U="))
             val svc = playbackService
             if (svc != null) {
                 svc.getCurrentMetadata()?.let { meta ->
@@ -672,5 +820,32 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun decryptKrc(base64Str: String): String = PlatformHttp.decryptKrc(base64Str)
+
+        @JavascriptInterface
+        fun openNcmLogin() {
+            uiHandler.post { openNcmLoginDialog() }
+        }
+
+        @JavascriptInterface
+        fun setNcmCookie(cookie: String) {
+            saveNcmCookie(cookie)
+        }
+
+        @JavascriptInterface
+        fun getNcmCookie(): String = PlatformHttp.ncmCookie
+
+        @JavascriptInterface
+        fun logoutNcm() {
+            PlatformHttp.ncmCookie = ""
+            getSharedPreferences("splayer_auth", Context.MODE_PRIVATE)
+                .edit()
+                .remove("ncm_cookie")
+                .apply()
+            uiHandler.post {
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+            }
+            evalJs("window.__SPLAYER_NCM_AUTH__ && window.__SPLAYER_NCM_AUTH__(\"\");")
+        }
     }
 }

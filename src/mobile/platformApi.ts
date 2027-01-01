@@ -19,6 +19,28 @@ export interface OnlineLyricResult {
   roma?: string;
 }
 
+export interface NcmProfile {
+  userId: number;
+  nickname: string;
+  avatarUrl: string;
+  vipType: number;
+}
+
+export interface NcmUserPlaylist extends OnlinePlaylist {
+  creatorId: number;
+  subscribed: boolean;
+}
+
+export interface LyricCandidate {
+  id: string;
+  source: OnlinePlatform;
+  title: string;
+  artist: string;
+  album: string;
+  duration: number;
+  item: MobileQueueItem;
+}
+
 const secureUrl = (url?: string): string => (url ? url.replace(/^http:\/\//i, "https://") : "");
 
 const decodeHtml = (str?: string): string => {
@@ -463,3 +485,115 @@ export const matchBestOnlineLyric = async (
   results.sort((a, b) => score(b) - score(a));
   return results[0];
 };
+
+/** 检索三平台歌词候选列表（供用户手动选择与回滚） */
+export const searchLyricCandidates = async (keyword: string): Promise<LyricCandidate[]> => {
+  const kw = keyword.trim();
+  if (!kw) return [];
+  const [ncm, qm, kg] = await Promise.all([
+    searchNcm(kw, 5).catch(() => []),
+    searchQm(kw, 5).catch(() => []),
+    searchKg(kw, 5).catch(() => []),
+  ]);
+  const toCand = (item: MobileQueueItem, source: OnlinePlatform): LyricCandidate => ({
+    id: item.id,
+    source,
+    title: item.title,
+    artist: item.artist,
+    album: item.album,
+    duration: item.duration,
+    item,
+  });
+  const merged: LyricCandidate[] = [];
+  const maxLen = Math.max(ncm.length, qm.length, kg.length);
+  for (let i = 0; i < maxLen; i++) {
+    if (ncm[i]) merged.push(toCand(ncm[i], "ncm"));
+    if (qm[i]) merged.push(toCand(qm[i], "qm"));
+    if (kg[i]) merged.push(toCand(kg[i], "kg"));
+  }
+  return merged;
+};
+
+/** 获取当前已登录的 NCM 账号信息 */
+export const fetchNcmAccount = async (): Promise<NcmProfile | null> => {
+  const res = await nativeHttp("https://music.163.com/api/nuser/account/get", {
+    headers: { Referer: "https://music.163.com/" },
+  });
+  const data = safeJson<{
+    code?: number;
+    account?: { id?: number; vipType?: number } | null;
+    profile?: { userId?: number; nickname?: string; avatarUrl?: string; vipType?: number } | null;
+  }>(res.body);
+  const profile = data?.profile;
+  if (!profile?.userId) return null;
+  return {
+    userId: profile.userId,
+    nickname: profile.nickname || "NCM 用户",
+    avatarUrl: secureUrl(profile.avatarUrl ? `${profile.avatarUrl}?param=200y200` : ""),
+    vipType: profile.vipType ?? data?.account?.vipType ?? 0,
+  };
+};
+
+/** 获取 NCM 用户歌单（含我喜欢的音乐、自建与收藏歌单） */
+export const fetchNcmUserPlaylists = async (uid: number): Promise<NcmUserPlaylist[]> => {
+  if (!uid) return [];
+  const res = await nativeHttp(
+    `https://music.163.com/api/user/playlist?uid=${uid}&limit=50&offset=0`,
+    { headers: { Referer: "https://music.163.com/" } },
+  );
+  const data = safeJson<{
+    playlist?: Array<{
+      id: number;
+      name: string;
+      coverImgUrl?: string;
+      playCount?: number;
+      trackCount?: number;
+      userId?: number;
+      subscribed?: boolean;
+      creator?: { userId?: number };
+    }>;
+  }>(res.body);
+  return (data?.playlist ?? []).map((p) => ({
+    id: String(p.id),
+    platform: "ncm",
+    name: p.name,
+    coverUrl: secureUrl(p.coverImgUrl ? `${p.coverImgUrl}?param=300y300` : ""),
+    playCount: p.playCount ?? 0,
+    trackCount: p.trackCount ?? 0,
+    creatorId: p.creator?.userId ?? p.userId ?? 0,
+    subscribed: Boolean(p.subscribed),
+  }));
+};
+
+/** 获取 NCM 每日推荐歌曲（需登录） */
+export const fetchNcmDailySongs = async (): Promise<MobileQueueItem[]> => {
+  const res = await nativeHttp("https://music.163.com/api/v3/discovery/recommend/songs", {
+    headers: { Referer: "https://music.163.com/" },
+  });
+  const data = safeJson<{
+    data?: {
+      dailySongs?: Array<{
+        id: number;
+        name: string;
+        dt?: number;
+        ar?: Array<{ name?: string }>;
+        al?: { name?: string; picUrl?: string };
+      }>;
+    };
+  }>(res.body);
+  return (data?.data?.dailySongs ?? []).map((t) => ({
+    id: `ncm:${t.id}`,
+    source: "ncm",
+    title: t.name || "未知曲目",
+    artist: (t.ar ?? [])
+      .map((a) => a.name)
+      .filter(Boolean)
+      .join(" / "),
+    album: t.al?.name ?? "",
+    duration: (t.dt ?? 0) / 1000,
+    path: "",
+    coverUrl: secureUrl(t.al?.picUrl ? `${t.al.picUrl}?param=400y400` : ""),
+    songId: String(t.id),
+  }));
+};
+
