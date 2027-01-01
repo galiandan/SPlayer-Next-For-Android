@@ -224,17 +224,6 @@ watch(activePlaylist, (next, prev) => {
   discoverNavDir.value = next && !prev ? "am-push" : "am-pop";
 });
 
-const accountViewKey = computed(() => {
-  if (showSettingsPage.value) return "settings";
-  if (accountSubView.value === "stats") return "stats";
-  if (accountSubView.value === "downloads") return "downloads";
-  if (accountPlaylist.value) return `pl:${accountPlaylist.value.id}`;
-  return "root";
-});
-watch(accountViewKey, (next, prev) => {
-  accountNavDir.value = next !== "root" && prev === "root" ? "am-push" : next === "root" ? "am-pop" : "am-push";
-});
-
 const powerMode = computed<PowerMode>({
   get: () => mobilePrefs.value.powerMode,
   set: (v) => {
@@ -503,6 +492,17 @@ const newPlaylistName = ref("");
 const accountSubView = ref<"none" | "stats" | "downloads" | "localFavorites" | "localPlaylist">(
   "none",
 );
+const accountViewKey = computed(() => {
+  if (showSettingsPage.value) return "settings";
+  if (accountSubView.value === "stats") return "stats";
+  if (accountSubView.value === "downloads") return "downloads";
+  if (accountPlaylist.value) return `pl:${accountPlaylist.value.id}`;
+  return "root";
+});
+watch(accountViewKey, (next, prev) => {
+  accountNavDir.value =
+    next !== "root" && prev === "root" ? "am-push" : next === "root" ? "am-pop" : "am-push";
+});
 const activeLocalPlaylist = ref<NativeLocalPlaylist | null>(null);
 const statsInitialTab = ref<"recent" | "top">("recent");
 const playStatsData = ref<NativePlayStatsPage>({

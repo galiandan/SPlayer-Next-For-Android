@@ -254,7 +254,7 @@ const submitImport = (): void => {
               <span class="am-table-label">关于 SPlayer Next</span>
             </span>
             <span class="am-row-right-val">
-              <span>v{{ appInfo?.versionName || "0.1.0-alpha" }}</span>
+              <span>v{{ appInfo?.versionName || "0.2.1-alpha" }}</span>
               <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
             </span>
           </button>
@@ -1077,8 +1077,8 @@ const submitImport = (): void => {
           </div>
           <div class="ms-about-name">SPlayer Next</div>
           <div class="ms-about-ver">
-            Android 移植版 v{{ appInfo?.versionName || "0.2.0-alpha" }} （Build
-            {{ appInfo?.versionCode ?? 2 }}）
+            Android 移植版 v{{ appInfo?.versionName || "0.2.1-alpha" }} （Build
+            {{ appInfo?.versionCode ?? 3 }}）
           </div>
         </div>
 

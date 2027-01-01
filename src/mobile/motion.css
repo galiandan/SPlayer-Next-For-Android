@@ -39,11 +39,17 @@
   min-height: 100%;
 }
 
+.am-nav-pane,
+.ms-pane {
+  background: var(--am-bg, #000000);
+}
+
 .am-push-enter-active,
 .am-push-leave-active,
 .am-pop-enter-active,
 .am-pop-leave-active {
   will-change: transform, opacity;
+  background: var(--am-bg, #000000);
 }
 
 .am-push-enter-active {
