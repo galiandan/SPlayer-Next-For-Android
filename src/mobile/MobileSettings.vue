@@ -2,6 +2,8 @@
 import type { PlayerBgRenderer } from "@/types/settings";
 import MobileIcon from "./MobileIcon.vue";
 import {
+  CACHE_SIZE_LIMIT_OPTIONS,
+  CACHE_STRATEGY_OPTIONS,
   formatBytes,
   LYRIC_RETURN_OPTIONS,
   LYRIC_SOURCE_OPTIONS,
@@ -11,7 +13,7 @@ import {
   type PowerMode,
   type SettingsSection,
 } from "./mobileSettings";
-import type { NativeAppInfo, NativeCacheStats } from "./androidBridge";
+import type { NativeAppInfo, NativeCacheStats, NativeSongCacheConfig } from "./androidBridge";
 
 const props = defineProps<{
   prefs: MobilePrefs;
@@ -32,6 +34,7 @@ const props = defineProps<{
   ncmAllowFallback: boolean;
   ncmAllowTrial: boolean;
   libraryCount: number;
+  songCacheConfig: NativeSongCacheConfig;
   cacheStats: NativeCacheStats;
   appInfo: NativeAppInfo | null;
 }>();
@@ -62,7 +65,13 @@ const emit = defineEmits<{
   (e: "open-url"): void;
   (e: "refresh-cache"): void;
   (e: "refresh-app-info"): void;
-  (e: "clear-cache", target: "covers" | "tracks" | "webview" | "all"): void;
+  (
+    e: "update-song-cache",
+    enabled: boolean,
+    sizeLimitMb: number,
+    strategy: "lru" | "playCount" | "fifo",
+  ): void;
+  (e: "clear-cache", target: "covers" | "tracks" | "songs" | "webview" | "all"): void;
   (e: "clear-library-index"): void;
   (e: "export-prefs"): void;
   (e: "import-prefs", rawJson: string): void;
@@ -98,6 +107,18 @@ const shortAudioLabel = computed(
 );
 
 const totalCacheText = computed(() => formatBytes(props.cacheStats.totalBytes));
+
+const currentCacheStrategyDesc = computed(
+  () =>
+    CACHE_STRATEGY_OPTIONS.find((item) => item.value === props.songCacheConfig.strategy)?.desc ??
+    "",
+);
+
+const currentCacheLimitLabel = computed(
+  () =>
+    CACHE_SIZE_LIMIT_OPTIONS.find((item) => item.value === props.songCacheConfig.sizeLimitMb)
+      ?.label ?? `${props.songCacheConfig.sizeLimitMb} MB`,
+);
 
 const goSection = (next: SettingsSection): void => {
   emit("update:section", next);
@@ -803,6 +824,92 @@ const submitImport = (): void => {
 
       <!-- ==================== 本地资料库与缓存 ==================== -->
       <div v-else-if="section === 'storage'" key="storage" class="ms-pane">
+        <div class="am-group-label">在线歌曲缓存</div>
+        <div class="am-inset-group">
+          <div class="am-group-pad">
+            <div class="am-segmented inside">
+              <button
+                class="am-seg-item"
+                :class="{ active: !songCacheConfig.enabled }"
+                @click="
+                  emit(
+                    'update-song-cache',
+                    false,
+                    songCacheConfig.sizeLimitMb,
+                    songCacheConfig.strategy,
+                  )
+                "
+              >
+                不缓存
+              </button>
+              <button
+                class="am-seg-item"
+                :class="{ active: songCacheConfig.enabled }"
+                @click="
+                  emit(
+                    'update-song-cache',
+                    true,
+                    songCacheConfig.sizeLimitMb,
+                    songCacheConfig.strategy,
+                  )
+                "
+              >
+                缓存
+              </button>
+            </div>
+          </div>
+
+          <template v-if="songCacheConfig.enabled">
+            <div class="am-group-pad border-top">
+              <div class="ms-sub-caption">最大缓存大小（当前：{{ currentCacheLimitLabel }}）</div>
+              <div class="ms-chip-grid">
+                <button
+                  v-for="opt in CACHE_SIZE_LIMIT_OPTIONS"
+                  :key="opt.value"
+                  class="am-preset-pill"
+                  :class="{ active: songCacheConfig.sizeLimitMb === opt.value }"
+                  @click="
+                    emit('update-song-cache', true, opt.value, songCacheConfig.strategy)
+                  "
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="am-group-pad border-top">
+              <div class="ms-sub-caption">缓存挑选方式</div>
+              <div class="ms-chip-grid">
+                <button
+                  v-for="opt in CACHE_STRATEGY_OPTIONS"
+                  :key="opt.value"
+                  class="am-preset-pill"
+                  :class="{ active: songCacheConfig.strategy === opt.value }"
+                  @click="
+                    emit('update-song-cache', true, songCacheConfig.sizeLimitMb, opt.value)
+                  "
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+          </template>
+
+          <div class="am-table-row last">
+            <span class="am-table-label muted">播放历史统计</span>
+            <span class="ms-right-muted">
+              {{ songCacheConfig.totalPlays }} 次 · {{ songCacheConfig.uniquePlayedTracks }} 首
+            </span>
+          </div>
+        </div>
+        <p class="am-group-footer">
+          {{
+            songCacheConfig.enabled
+              ? `${currentCacheStrategyDesc}（试听片段不会写入缓存，调整上限或策略后立即生效）`
+              : "关闭后每次播放都会在线拉取音频，不占用手机存储空间"
+          }}
+        </p>
+
         <div class="am-group-label">本地曲库</div>
         <div class="am-inset-group">
           <div class="am-group-pad">
@@ -835,6 +942,15 @@ const submitImport = (): void => {
 
         <div class="am-group-label">缓存管理</div>
         <div class="am-inset-group">
+          <div class="am-table-row">
+            <div class="ms-cache-text">
+              <span class="am-table-label">在线歌曲缓存</span>
+              <span class="ms-cache-sub">
+                {{ formatBytes(cacheStats.songBytes) }} · {{ cacheStats.songFiles }} 首歌曲
+              </span>
+            </div>
+            <button class="ms-mini-action" @click="emit('clear-cache', 'songs')">清理</button>
+          </div>
           <div class="am-table-row">
             <div class="ms-cache-text">
               <span class="am-table-label">封面缩略图缓存</span>
@@ -897,7 +1013,7 @@ const submitImport = (): void => {
           </button>
         </div>
         <p class="am-group-footer">
-          当前仅缓存本地扫描封面与临时导入音频；在线音频与歌词尚无离线磁盘缓存
+          在线歌曲缓存与 play_history 播放次数均存储于 SQLite；歌词目前仍在线实时拉取
         </p>
       </div>
 

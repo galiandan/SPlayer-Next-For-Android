@@ -125,6 +125,8 @@ class PlaybackService : Service() {
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
+    lateinit var songCache: SongCacheManager
+        private set
 
     @Volatile
     private var currentMetadata: TrackMetadata? = null
@@ -215,6 +217,7 @@ class PlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        songCache = SongCacheManager(this)
         loadServiceSettings()
         createNotificationChannel()
 
@@ -322,6 +325,7 @@ class PlaybackService : Service() {
         if (handle != 0L) {
             NativeAudioEngine.nativeDestroy(handle)
         }
+        songCache.release()
         scope.cancel()
         super.onDestroy()
     }
@@ -473,11 +477,21 @@ class PlaybackService : Service() {
         currentItem = item
         pendingResumePositionSec = null
         var resolvedInfo: ResolvedPlayUrl? = null
-        val resolvedSource = when (item.source.lowercase()) {
-            "local", "url" -> item.path
-            "ncm", "qm", "kg" -> {
-                if (item.path.startsWith("http")) {
-                    item.path
+        var usedCacheKey: String? = null
+        var usedCacheFilename: String? = null
+        var pendingDownloadKey: String? = null
+        val isOnlineSource = item.source.lowercase() in setOf("ncm", "qm", "kg") && !item.path.startsWith("http")
+
+        var resolvedSource = when {
+            !isOnlineSource -> item.path
+            else -> {
+                val cacheKey = songCache.cacheKeyFor(item, PlatformHttp.ncmQuality)
+                val hit = songCache.lookup(cacheKey)
+                if (hit != null) {
+                    usedCacheKey = hit.cacheKey
+                    usedCacheFilename = hit.filename
+                    resolvedInfo = hit.qualityInfo
+                    hit.filePath
                 } else {
                     val info = PlatformHttp.resolveOnlinePlayInfo(
                         item.source,
@@ -486,10 +500,10 @@ class PlaybackService : Service() {
                         item.songHash
                     )
                     resolvedInfo = info
+                    pendingDownloadKey = cacheKey
                     info.url
                 }
             }
-            else -> item.path
         }
 
         if (resolvedSource.isBlank()) {
@@ -501,17 +515,55 @@ class PlaybackService : Service() {
         }
 
         requestAudioFocus()
-        val raw = NativeAudioEngine.nativeLoad(handle, resolvedSource, true)
-        val parsed = TrackMetadata.fromJson(raw)
+        if (usedCacheFilename != null) {
+            songCache.pinnedFilename = usedCacheFilename
+        }
+        var raw = NativeAudioEngine.nativeLoad(handle, resolvedSource, true)
+        var parsed = TrackMetadata.fromJson(raw)
+
+        // 若本地缓存损坏导致解码失败，自动清理并回退到在线直链重试一次
+        if (!parsed.ok && usedCacheKey != null) {
+            songCache.pinnedFilename = null
+            songCache.invalidate(usedCacheKey)
+            usedCacheKey = null
+            val retryInfo = PlatformHttp.resolveOnlinePlayInfo(
+                item.source,
+                item.songId,
+                item.songMid,
+                item.songHash
+            )
+            if (retryInfo.url.isNotBlank()) {
+                resolvedInfo = retryInfo
+                resolvedSource = retryInfo.url
+                pendingDownloadKey = songCache.cacheKeyFor(item, PlatformHttp.ncmQuality)
+                raw = NativeAudioEngine.nativeLoad(handle, resolvedSource, true)
+                parsed = TrackMetadata.fromJson(raw)
+            }
+        }
+
         if (!parsed.ok) {
+            songCache.pinnedFilename = null
             onError?.invoke(parsed.error ?: "加载失败")
             onTrackChanged?.invoke(parsed, item)
             return
         }
 
+        if (usedCacheKey == null) {
+            songCache.pinnedFilename = null
+        }
         currentQualityInfo = resolvedInfo?.toJson()
         if (startPosSec != null && startPosSec > 1.0) {
             NativeAudioEngine.nativeSeek(handle, startPosSec)
+        }
+
+        // 记录真实播放次数与时间（对齐上游 play_history，供「播放次数」策略淘汰与统计复用）
+        songCache.recordPlay(item)
+
+        // 缓存未命中时在后台异步落盘，不影响首帧起播延迟
+        val dlKey = pendingDownloadKey
+        val dlInfo = resolvedInfo
+        if (dlKey != null && dlInfo != null) {
+            songCache.scheduleDownload(item, dlKey, dlInfo)
         }
 
         // 用队列项信息兜底在线流缺失或为 null 的标签/封面
@@ -563,7 +615,7 @@ class PlaybackService : Service() {
         return snap
     }
 
-    /** 切换 NCM 音质后按原进度热重载当前曲目 */
+    /** 切换 NCM 音质后按原进度热重载当前曲目（优先命中对应档位本地缓存） */
     fun reloadCurrentNcm() {
         val item = currentItem ?: return
         if (!item.source.equals("ncm", ignoreCase = true)) return
@@ -573,16 +625,33 @@ class PlaybackService : Service() {
         val resumePos = snap.position.coerceAtLeast(0.0)
         val wasPlaying = snap.isPlaying
         scope.launch {
-            val info = PlatformHttp.resolveOnlinePlayInfo("ncm", item.songId, item.songMid, item.songHash)
-            if (info.url.isBlank()) {
-                onError?.invoke(info.error.ifBlank { "切换音质失败，未能获取播放链接" })
-                return@launch
+            val cacheKey = songCache.cacheKeyFor(item, PlatformHttp.ncmQuality)
+            val hit = songCache.lookup(cacheKey)
+            val info: ResolvedPlayUrl
+            val loadSource: String
+            if (hit != null) {
+                info = hit.qualityInfo
+                loadSource = hit.filePath
+                songCache.pinnedFilename = hit.filename
+            } else {
+                info = PlatformHttp.resolveOnlinePlayInfo("ncm", item.songId, item.songMid, item.songHash)
+                if (info.url.isBlank()) {
+                    onError?.invoke(info.error.ifBlank { "切换音质失败，未能获取播放链接" })
+                    return@launch
+                }
+                loadSource = info.url
             }
-            val raw = NativeAudioEngine.nativeLoad(handle, info.url, wasPlaying)
+            val raw = NativeAudioEngine.nativeLoad(handle, loadSource, wasPlaying)
             val parsed = TrackMetadata.fromJson(raw)
             if (!parsed.ok) {
+                if (hit != null) songCache.invalidate(hit.cacheKey)
+                songCache.pinnedFilename = null
                 onError?.invoke(parsed.error ?: "切换音质失败")
                 return@launch
+            }
+            if (hit == null) {
+                songCache.pinnedFilename = null
+                songCache.scheduleDownload(item, cacheKey, info)
             }
             if (resumePos > 1.0) {
                 NativeAudioEngine.nativeSeek(handle, resumePos)

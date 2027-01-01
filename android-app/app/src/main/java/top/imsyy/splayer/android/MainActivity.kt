@@ -325,6 +325,7 @@ class MainActivity : AppCompatActivity() {
             put("pauseOnDeviceSwitch", svc.isPauseOnDeviceSwitch())
             put("rememberLastTrack", svc.isRememberLastTrack())
             put("duckOnFocusLoss", svc.isDuckOnFocusLoss())
+            put("songCache", svc.songCache.getConfigAndStatsJson())
             put("appInfo", buildAppInfoJson())
         }
         evalJs("window.__SPLAYER_NATIVE_SETTINGS__ && window.__SPLAYER_NATIVE_SETTINGS__($nativeSettings);")
@@ -542,16 +543,20 @@ class MainActivity : AppCompatActivity() {
     private fun buildCacheStatsJson(): JSONObject {
         val coversDir = File(cacheDir, "covers")
         val tracksDir = File(cacheDir, "tracks")
+        val songsDir = File(cacheDir, "songs")
         val (coverBytes, coverFiles) = dirStats(coversDir)
         val (trackBytes, trackFiles) = dirStats(tracksDir)
+        val (songBytes, songFiles) = dirStats(songsDir)
         val (totalBytes, totalFiles) = dirStats(cacheDir)
-        val webBytes = (totalBytes - coverBytes - trackBytes).coerceAtLeast(0L)
-        val webFiles = (totalFiles - coverFiles - trackFiles).coerceAtLeast(0)
+        val webBytes = (totalBytes - coverBytes - trackBytes - songBytes).coerceAtLeast(0L)
+        val webFiles = (totalFiles - coverFiles - trackFiles - songFiles).coerceAtLeast(0)
         return JSONObject().apply {
             put("coverBytes", coverBytes)
             put("coverFiles", coverFiles)
             put("trackBytes", trackBytes)
             put("trackFiles", trackFiles)
+            put("songBytes", songBytes)
+            put("songFiles", songFiles)
             put("webBytes", webBytes)
             put("webFiles", webFiles)
             put("totalBytes", totalBytes)
@@ -734,6 +739,7 @@ class MainActivity : AppCompatActivity() {
                 obj.put("pauseOnDeviceSwitch", svc.isPauseOnDeviceSwitch())
                 obj.put("rememberLastTrack", svc.isRememberLastTrack())
                 obj.put("duckOnFocusLoss", svc.isDuckOnFocusLoss())
+                obj.put("songCache", svc.songCache.getConfigAndStatsJson())
                 svc.getCurrentMetadata()?.let { meta ->
                     val trackJson = meta.toWebJson()
                     val item = svc.getCurrentItem()
@@ -1030,6 +1036,27 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getSongCacheConfig(): String {
+            return playbackService?.songCache?.getConfigAndStatsJson()?.toString()
+                ?: JSONObject().apply {
+                    put("enabled", false)
+                    put("sizeLimitMb", 1024)
+                    put("strategy", "lru")
+                    put("songBytes", 0L)
+                    put("songFiles", 0)
+                    put("totalPlays", 0)
+                    put("uniquePlayedTracks", 0)
+                }.toString()
+        }
+
+        @JavascriptInterface
+        fun setSongCacheConfig(enabled: Boolean, sizeLimitMb: Int, strategy: String): String {
+            val svc = playbackService ?: return getSongCacheConfig()
+            svc.songCache.updateConfig(enabled, sizeLimitMb, strategy)
+            return svc.songCache.getConfigAndStatsJson().toString()
+        }
+
+        @JavascriptInterface
         fun getCacheStats(): String = buildCacheStatsJson().toString()
 
         @JavascriptInterface
@@ -1051,11 +1078,13 @@ class MainActivity : AppCompatActivity() {
                     lastTempTrack = null
                     clearDirContents(File(cacheDir, "tracks"))
                 }
+                "songs" -> playbackService?.songCache?.clearAll()
                 "webview" -> clearWebViewSync()
                 "all" -> {
                     lastTempTrack = null
                     clearDirContents(File(cacheDir, "covers"))
                     clearDirContents(File(cacheDir, "tracks"))
+                    playbackService?.songCache?.clearAll()
                     clearWebViewSync()
                 }
             }

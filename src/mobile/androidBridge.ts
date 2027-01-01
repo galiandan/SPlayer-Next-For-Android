@@ -80,9 +80,22 @@ export interface NativeCacheStats {
   coverFiles: number;
   trackBytes: number;
   trackFiles: number;
+  songBytes: number;
+  songFiles: number;
   webBytes: number;
   webFiles: number;
   totalBytes: number;
+}
+
+/** 在线歌曲缓存配置与播放统计 */
+export interface NativeSongCacheConfig {
+  enabled: boolean;
+  sizeLimitMb: number;
+  strategy: "lru" | "playCount" | "fifo";
+  songBytes: number;
+  songFiles: number;
+  totalPlays: number;
+  uniquePlayedTracks: number;
 }
 
 /** 原生应用与 Rust 引擎状态信息 */
@@ -181,6 +194,8 @@ export interface SPlayerAndroidBridge {
   setPauseOnDeviceSwitch(enabled: boolean): void;
   setRememberLastTrack(enabled: boolean): void;
   setDuckOnFocusLoss(enabled: boolean): void;
+  getSongCacheConfig(): string;
+  setSongCacheConfig(enabled: boolean, sizeLimitMb: number, strategy: string): string;
   getCacheStats(): string;
   clearCache(target: string): string;
   getAppInfo(): string;
@@ -205,6 +220,7 @@ declare global {
       pauseOnDeviceSwitch?: boolean;
       rememberLastTrack?: boolean;
       duckOnFocusLoss?: boolean;
+      songCache?: NativeSongCacheConfig;
       appInfo?: NativeAppInfo;
     }) => void;
     __SPLAYER_BACK__?: () => boolean;

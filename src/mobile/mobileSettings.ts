@@ -139,3 +139,27 @@ export const LYRIC_SOURCE_OPTIONS: Array<{ value: LyricSourcePref; label: string
   { value: "kg", label: "KG" },
   { value: "self", label: "仅本地" },
 ];
+
+export const CACHE_SIZE_LIMIT_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 256, label: "256 MB" },
+  { value: 512, label: "512 MB" },
+  { value: 1024, label: "1 GB" },
+  { value: 2048, label: "2 GB" },
+  { value: 5120, label: "5 GB" },
+  { value: 10240, label: "10 GB" },
+  { value: 0, label: "不限" },
+];
+
+export const CACHE_STRATEGY_OPTIONS: Array<{
+  value: "lru" | "playCount" | "fifo";
+  label: string;
+  desc: string;
+}> = [
+  { value: "lru", label: "最近播放", desc: "优先保留最近听过的歌曲，超限时先淘汰最久未播" },
+  {
+    value: "playCount",
+    label: "播放次数",
+    desc: "复用上游 play_history 统计，优先保留播放次数最多的歌曲",
+  },
+  { value: "fifo", label: "缓存时间", desc: "优先保留最新缓存的歌曲，超限时先淘汰最早写入" },
+];

@@ -23,6 +23,7 @@ import {
   type NativeQualityInfo,
   type NativeQueueState,
   type NativeScannedTrack,
+  type NativeSongCacheConfig,
   type NativeTrackMeta,
 } from "./androidBridge";
 import {
@@ -283,11 +284,22 @@ const ncmLoggedIn = ref(false);
 const ncmQuality = ref("lossless");
 const ncmAllowFallback = ref(true);
 const ncmAllowTrial = ref(true);
+const songCacheConfig = ref<NativeSongCacheConfig>({
+  enabled: false,
+  sizeLimitMb: 1024,
+  strategy: "lru",
+  songBytes: 0,
+  songFiles: 0,
+  totalPlays: 0,
+  uniquePlayedTracks: 0,
+});
 const cacheStats = ref<NativeCacheStats>({
   coverBytes: 0,
   coverFiles: 0,
   trackBytes: 0,
   trackFiles: 0,
+  songBytes: 0,
+  songFiles: 0,
   webBytes: 0,
   webFiles: 0,
   totalBytes: 0,
@@ -479,6 +491,7 @@ const qualityDetailSummary = computed(() => {
   const size = formatFileSizeMB(info.size);
   if (br) parts.push(br);
   if (size) parts.push(size);
+  if (info.source === "cache") parts.push("已缓存");
   if (info.source === "outer") parts.push("外链");
   return parts.join(" · ");
 });
@@ -1218,13 +1231,46 @@ const playTrackByBehavior = (
 };
 
 const refreshCacheStats = (): void => {
-  const raw = getAndroidBridge()?.getCacheStats();
-  if (!raw) return;
-  try {
-    cacheStats.value = JSON.parse(raw) as NativeCacheStats;
-  } catch {
-    // 忽略异常
+  const bridge = getAndroidBridge();
+  if (!bridge) return;
+  const raw = bridge.getCacheStats();
+  if (raw) {
+    try {
+      cacheStats.value = JSON.parse(raw) as NativeCacheStats;
+    } catch {
+      // 忽略异常
+    }
   }
+  const rawCfg = bridge.getSongCacheConfig();
+  if (rawCfg) {
+    try {
+      songCacheConfig.value = JSON.parse(rawCfg) as NativeSongCacheConfig;
+    } catch {
+      // 忽略异常
+    }
+  }
+};
+
+const updateSongCacheConfig = (
+  enabled: boolean,
+  sizeLimitMb: number,
+  strategy: "lru" | "playCount" | "fifo",
+): void => {
+  const bridge = getAndroidBridge();
+  if (!bridge) {
+    songCacheConfig.value = { ...songCacheConfig.value, enabled, sizeLimitMb, strategy };
+    return;
+  }
+  const raw = bridge.setSongCacheConfig(enabled, sizeLimitMb, strategy);
+  if (raw) {
+    try {
+      songCacheConfig.value = JSON.parse(raw) as NativeSongCacheConfig;
+    } catch {
+      // 忽略异常
+    }
+  }
+  // 立即刷新缓存统计以反映触发淘汰后的真实占用
+  setTimeout(refreshCacheStats, 250);
 };
 
 const refreshAppInfo = (): void => {
@@ -1237,7 +1283,7 @@ const refreshAppInfo = (): void => {
   }
 };
 
-const handleClearCache = (target: "covers" | "tracks" | "webview" | "all"): void => {
+const handleClearCache = (target: "covers" | "tracks" | "songs" | "webview" | "all"): void => {
   const raw = getAndroidBridge()?.clearCache(target);
   if (raw) {
     try {
@@ -1246,14 +1292,19 @@ const handleClearCache = (target: "covers" | "tracks" | "webview" | "all"): void
       // 忽略异常
     }
   }
+  if (target === "songs" || target === "all") {
+    refreshCacheStats();
+  }
   const label =
     target === "covers"
       ? "封面缓存"
       : target === "tracks"
         ? "临时音频缓存"
-        : target === "webview"
-          ? "WebView 缓存"
-          : "全部缓存";
+        : target === "songs"
+          ? "在线歌曲缓存"
+          : target === "webview"
+            ? "WebView 缓存"
+            : "全部缓存";
   showToast(`已清理${label}（剩余 ${formatBytes(cacheStats.value.totalBytes)}）`);
 };
 
@@ -1746,6 +1797,7 @@ onMounted(() => {
     if (typeof payload.duckOnFocusLoss === "boolean") {
       duckOnFocusLoss.value = payload.duckOnFocusLoss;
     }
+    if (payload.songCache) songCacheConfig.value = payload.songCache;
     if (payload.appInfo) appInfo.value = payload.appInfo;
   };
   window.__SPLAYER_NCM_AUTH__ = (cookie: string) => {
@@ -1776,6 +1828,7 @@ onMounted(() => {
         pauseOnDeviceSwitch?: boolean;
         rememberLastTrack?: boolean;
         duckOnFocusLoss?: boolean;
+        songCache?: NativeSongCacheConfig;
         appInfo?: NativeAppInfo;
         track?: NativeTrackMeta | null;
         queue?: NativeQueueState | null;
@@ -1810,6 +1863,7 @@ onMounted(() => {
       if (typeof parsed.duckOnFocusLoss === "boolean") {
         duckOnFocusLoss.value = parsed.duckOnFocusLoss;
       }
+      if (parsed.songCache) songCacheConfig.value = parsed.songCache;
       if (parsed.appInfo) appInfo.value = parsed.appInfo;
       if (parsed.ncmLoggedIn) {
         ncmLoggedIn.value = true;
@@ -2342,6 +2396,7 @@ onUnmounted(() => {
             :ncm-allow-fallback="ncmAllowFallback"
             :ncm-allow-trial="ncmAllowTrial"
             :library-count="libraryTracks.length"
+            :song-cache-config="songCacheConfig"
             :cache-stats="cacheStats"
             :app-info="appInfo"
             @exit="showSettingsPage = false; settingsSection = 'home'"
@@ -2368,6 +2423,7 @@ onUnmounted(() => {
             @open-url="activeDrawer = 'url'"
             @refresh-cache="refreshCacheStats"
             @refresh-app-info="refreshAppInfo"
+            @update-song-cache="updateSongCacheConfig"
             @clear-cache="handleClearCache"
             @clear-library-index="handleClearLibraryIndex"
             @export-prefs="handleExportPrefs"
