@@ -613,6 +613,7 @@ impl InnerPlayer {
     }
 
     /// 获取当前真实的音频流与输出信息
+    #[cfg(feature = "napi-bindings")]
     pub fn stream_info(&self) -> crate::bindings::JsAudioStreamInfo {
         let (device_name, is_exclusive, output_sample_rate, output_channels, output_bits) =
             if let Some(output) = &self.output {

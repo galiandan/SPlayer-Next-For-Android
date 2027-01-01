@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">SPlayer Next</string>
+    <string name="notification_channel_name">音频播放</string>
+</resources>

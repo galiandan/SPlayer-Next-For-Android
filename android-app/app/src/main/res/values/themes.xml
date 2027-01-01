@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.SPlayerNext" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:statusBarColor">#0E1015</item>
+        <item name="android:navigationBarColor">#0E1015</item>
+        <item name="android:windowBackground">#0E1015</item>
+        <item name="colorPrimary">#FF5A5F</item>
+        <item name="colorSecondary">#4FD1C5</item>
+    </style>
+</resources>

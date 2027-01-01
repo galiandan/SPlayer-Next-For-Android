@@ -2,6 +2,9 @@
 //! 通过 NAPI-RS 暴露给 Node.js，作为 Electron 主进程的原生模块。
 
 mod analysis;
+#[cfg(feature = "android-jni")]
+mod android_jni;
+#[cfg(feature = "napi-bindings")]
 mod bindings;
 mod decoder;
 mod dsp;
@@ -16,4 +19,7 @@ mod scanner;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "android-jni")]
+pub use android_jni::*;
+#[cfg(feature = "napi-bindings")]
 pub use bindings::*;

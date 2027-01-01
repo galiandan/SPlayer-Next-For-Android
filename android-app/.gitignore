@@ -1,0 +1,13 @@
+# Gradle 与 Android Studio 缓存
+.gradle/
+local.properties
+*.iml
+.idea/
+
+# 构建产物与原生交叉编译库
+build/
+app/build/
+app/src/main/jniLibs/
+*.apk
+*.aab
+*.so
