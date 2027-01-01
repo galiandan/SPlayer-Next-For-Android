@@ -24,7 +24,14 @@ android {
             isMinifyEnabled = false
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            // 暂复用 debug 签名，方便直接覆盖安装保留账号与数据库
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
