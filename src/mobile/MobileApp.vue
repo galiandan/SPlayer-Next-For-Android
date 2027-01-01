@@ -18,6 +18,7 @@ import {
   getAndroidBridge,
   type MobileQueueItem,
   type NativePlaybackState,
+  type NativeQualityInfo,
   type NativeQueueState,
   type NativeScannedTrack,
   type NativeTrackMeta,
@@ -179,9 +180,21 @@ let lastLyricTrackKey = "";
 const showSettingsPage = ref(false);
 const ncmLoggedIn = ref(false);
 const ncmQuality = ref("lossless");
-const ncmQualityLabel = computed(
-  () => NCM_QUALITY_OPTIONS.find((q) => q.key === ncmQuality.value)?.label ?? "无损 FLAC",
-);
+const ncmAllowFallback = ref(true);
+const currentQualityInfo = ref<NativeQualityInfo | null>(null);
+const ncmLevelLabel = (key?: string): string => {
+  if (!key) return "未知档位";
+  const matched = NCM_QUALITY_OPTIONS.find((q) => q.key === key.toLowerCase());
+  if (matched) return matched.label;
+  if (key === "sky") return "沉浸环绕";
+  if (key === "vivid") return "臻音全景";
+  return key;
+};
+const formatBitrateKbps = (br?: number): string =>
+  br && br > 0 ? `${Math.round(br / 1000)} kbps` : "";
+const formatFileSizeMB = (bytes?: number): string =>
+  bytes && bytes > 0 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : "";
+const ncmQualityLabel = computed(() => ncmLevelLabel(ncmQuality.value));
 const ncmProfile = ref<NcmProfile | null>(null);
 const ncmPlaylists = shallowRef<NcmUserPlaylist[]>([]);
 const loadingAccount = ref(false);
@@ -317,11 +330,30 @@ const activeGroupTracks = computed(() => {
 const heroPlaylists = computed(() => playlists.value.slice(0, 6));
 const gridPlaylists = computed(() => (playlists.value.length > 6 ? playlists.value.slice(6) : playlists.value));
 
-/** 播放页时间条中央的极简品质徽章 */
+/** 播放页时间条中央的真实品质徽章 */
 const qualityBadgeText = computed(() => {
+  const info = currentQualityInfo.value;
+  if (currentSource.value === "ncm" && info?.actualLevel) {
+    const label = ncmLevelLabel(info.actualLevel);
+    if (info.isTrial) return `${label} · 试听`;
+    if (info.degraded) return `${label} ↓`;
+    return label;
+  }
   if (formatBadge.value) return formatBadge.value;
   if (lyricSourceLabel.value) return lyricSourceLabel.value;
   return "";
+});
+
+const qualityDetailSummary = computed(() => {
+  const info = currentQualityInfo.value;
+  if (!info) return "";
+  const parts: string[] = [];
+  const br = formatBitrateKbps(info.bitrate);
+  const size = formatFileSizeMB(info.size);
+  if (br) parts.push(br);
+  if (size) parts.push(size);
+  if (info.source === "outer") parts.push("外链");
+  return parts.join(" · ");
 });
 
 const showToast = (msg: string): void => {
@@ -779,10 +811,14 @@ const openDailyRecommend = async (): Promise<void> => {
   }
 };
 
+let lastQualityNoticeKey = "";
+let pendingQualitySwitch = false;
+
 const applyTrackMeta = (meta: NativeTrackMeta): void => {
   loadingTrack.value = false;
   if (!meta.ok) {
     errorText.value = meta.error || "加载音频失败";
+    pendingQualitySwitch = false;
     return;
   }
   errorText.value = "";
@@ -792,6 +828,7 @@ const applyTrackMeta = (meta: NativeTrackMeta): void => {
   artist.value = [rawArtist.value, album.value].filter(Boolean).join(" — ") || "未知歌手";
   coverUrl.value = meta.coverUrl || meta.queueItem?.coverUrl || "";
   currentSource.value = meta.queueItem?.source || meta.source || "";
+  currentQualityInfo.value = meta.qualityInfo ?? null;
   durationMs.value = Math.max(0, Math.round((meta.duration || 0) * 1000));
   setDuration(durationMs.value);
 
@@ -802,6 +839,28 @@ const applyTrackMeta = (meta: NativeTrackMeta): void => {
   }
   if (meta.bitsPerSample) parts.push(`${meta.bitsPerSample}bit`);
   formatBadge.value = parts.join(" ");
+
+  const qi = meta.qualityInfo;
+  if (currentSource.value === "ncm" && qi?.actualLevel) {
+    const noticeKey = `${meta.queueItem?.id ?? title.value}|${qi.requestedLevel ?? ""}|${qi.actualLevel}|${qi.isTrial ? 1 : 0}`;
+    if (pendingQualitySwitch || noticeKey !== lastQualityNoticeKey) {
+      lastQualityNoticeKey = noticeKey;
+      const reqLabel = ncmLevelLabel(qi.requestedLevel);
+      const actLabel = ncmLevelLabel(qi.actualLevel);
+      const br = formatBitrateKbps(qi.bitrate);
+      const brSuffix = br ? `（${br}）` : "";
+      if (qi.isTrial) {
+        showToast(`当前为试听片段：${actLabel}${brSuffix}`);
+      } else if (qi.degraded) {
+        showToast(`已从「${reqLabel}」降级为「${actLabel}」${brSuffix}`);
+      } else if (pendingQualitySwitch) {
+        showToast(`已切换为「${actLabel}」${brSuffix}`);
+      }
+      pendingQualitySwitch = false;
+    }
+  } else {
+    pendingQualitySwitch = false;
+  }
 
   void resolveTrackLyric(meta);
 };
@@ -935,10 +994,18 @@ const selectNcmQuality = (level: string): void => {
   const changed = ncmQuality.value !== level;
   ncmQuality.value = level;
   const shouldReload = changed && currentSource.value === "ncm" && hasTrack.value;
+  pendingQualitySwitch = shouldReload;
   getAndroidBridge()?.setNcmQuality(level, shouldReload);
   activeDrawer.value = "none";
-  const label = NCM_QUALITY_OPTIONS.find((q) => q.key === level)?.label ?? level;
-  showToast(shouldReload ? `已切换为「${label}」，正在重新缓冲…` : `NCM 默认音质已设为「${label}」`);
+  const label = ncmLevelLabel(level);
+  showToast(shouldReload ? `正在请求「${label}」…` : `NCM 目标音质已设为「${label}」`);
+};
+
+const toggleNcmAllowFallback = (): void => {
+  const next = !ncmAllowFallback.value;
+  ncmAllowFallback.value = next;
+  getAndroidBridge()?.setNcmAllowFallback(next);
+  showToast(next ? "已开启无权限自动降级" : "已关闭自动降级（无权限将提示）");
 };
 
 const skipPrev = (): void => {
@@ -1300,6 +1367,7 @@ onMounted(() => {
         hasAudioPermission?: boolean;
         ncmLoggedIn?: boolean;
         ncmQuality?: string;
+        ncmAllowFallback?: boolean;
         track?: NativeTrackMeta | null;
         queue?: NativeQueueState | null;
         state?: NativePlaybackState | null;
@@ -1311,6 +1379,9 @@ onMounted(() => {
       }
       if (typeof parsed.ncmQuality === "string" && parsed.ncmQuality) {
         ncmQuality.value = parsed.ncmQuality;
+      }
+      if (typeof parsed.ncmAllowFallback === "boolean") {
+        ncmAllowFallback.value = parsed.ncmAllowFallback;
       }
       if (parsed.ncmLoggedIn) {
         ncmLoggedIn.value = true;
@@ -1906,15 +1977,25 @@ onUnmounted(() => {
 
           <div class="am-group-label">在线音质</div>
           <div class="am-inset-group">
-            <button class="am-table-row btn last" @click="activeDrawer = 'quality'">
-              <span class="am-table-label">NCM 播放音质</span>
+            <button class="am-table-row btn" @click="activeDrawer = 'quality'">
+              <span class="am-table-label">NCM 目标音质</span>
               <span class="am-row-right-val">
                 <span>{{ ncmQualityLabel }}</span>
                 <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
               </span>
             </button>
+            <div class="am-table-row last" @click="toggleNcmAllowFallback">
+              <span class="am-table-label">无权限时自动降级</span>
+              <span class="ios-switch" :class="{ on: ncmAllowFallback }" />
+            </div>
           </div>
-          <p class="am-group-footer">账号无对应档位权限时会自动向下回退，确保正常播放</p>
+          <p class="am-group-footer">
+            {{
+              ncmAllowFallback
+                ? "开启后，账号无所选档位权限时会自动向下回退并提示实际播放档位"
+                : "关闭后，若账号无所选档位权限将直接提示，不再静默降级"
+            }}
+          </p>
 
           <div class="am-group-label">资料库与工具</div>
           <div class="am-inset-group">
@@ -2332,6 +2413,10 @@ onUnmounted(() => {
                 <span>{{ formatTime(displayPositionMs) }}</span>
                 <button
                   class="am-quality-pill"
+                  :class="{
+                    degraded: currentSource === 'ncm' && currentQualityInfo?.degraded && !currentQualityInfo?.isTrial,
+                    trial: currentSource === 'ncm' && currentQualityInfo?.isTrial,
+                  }"
                   @click="activeDrawer = 'quality'"
                 >
                   {{ qualityBadgeText || ncmQualityLabel }}
@@ -2609,7 +2694,7 @@ onUnmounted(() => {
     <section
       v-else-if="activeDrawer === 'quality'"
       key="quality"
-      class="am-sheet"
+      class="am-sheet scrollable"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
       <div class="am-sheet-handle" />
@@ -2621,6 +2706,50 @@ onUnmounted(() => {
           </p>
         </div>
       </div>
+
+      <!-- 当前曲目真实返回音质信息卡 -->
+      <div v-if="currentSource === 'ncm' && currentQualityInfo?.actualLevel" class="am-quality-summary">
+        <div class="am-qs-row">
+          <span class="am-qs-label">实际播放</span>
+          <span class="am-qs-val">
+            {{ ncmLevelLabel(currentQualityInfo.actualLevel) }}
+            <span
+              class="am-qs-badge"
+              :class="{
+                trial: currentQualityInfo.isTrial,
+                degraded: currentQualityInfo.degraded && !currentQualityInfo.isTrial,
+                matched: !currentQualityInfo.degraded && !currentQualityInfo.isTrial,
+              }"
+            >
+              {{
+                currentQualityInfo.isTrial
+                  ? "试听片段"
+                  : currentQualityInfo.degraded
+                    ? "已降级"
+                    : "原生档位"
+              }}
+            </span>
+          </span>
+        </div>
+        <div class="am-qs-meta">
+          <span>目标：{{ ncmLevelLabel(currentQualityInfo.requestedLevel) }}</span>
+          <span v-if="qualityDetailSummary">{{ qualityDetailSummary }}</span>
+          <span v-else-if="formatBadge">{{ formatBadge }}</span>
+        </div>
+      </div>
+
+      <div class="am-inset-group compact">
+        <div class="am-table-row last" @click="toggleNcmAllowFallback">
+          <div class="am-quality-item-text">
+            <span class="am-table-label">无权限时自动降级</span>
+            <span class="am-quality-desc">
+              {{ ncmAllowFallback ? "自动回退至可播最高档并提示" : "无权限时直接提示，不静默降级" }}
+            </span>
+          </div>
+          <span class="ios-switch" :class="{ on: ncmAllowFallback }" />
+        </div>
+      </div>
+
       <div class="am-inset-group compact">
         <button
           v-for="(opt, idx) in NCM_QUALITY_OPTIONS"
@@ -2630,7 +2759,19 @@ onUnmounted(() => {
           @click="selectNcmQuality(opt.key)"
         >
           <div class="am-quality-item-text">
-            <span class="am-table-label" :class="{ red: ncmQuality === opt.key }">{{ opt.label }}</span>
+            <span class="am-table-label" :class="{ red: ncmQuality === opt.key }">
+              {{ opt.label }}
+              <span
+                v-if="
+                  currentSource === 'ncm' &&
+                  currentQualityInfo?.degraded &&
+                  currentQualityInfo?.actualLevel === opt.key
+                "
+                class="am-actual-tag"
+              >
+                实际播放
+              </span>
+            </span>
             <span class="am-quality-desc">{{ opt.desc }}</span>
           </div>
           <span v-if="ncmQuality === opt.key" class="am-check-dot">✓</span>
@@ -4960,5 +5101,88 @@ button {
 .drawer-pop-leave-to {
   transform: translateY(100%);
   opacity: 0.85;
+}
+
+/* 音质真实回显与降级状态样式 */
+.am-quality-pill.degraded {
+  background: rgba(255, 159, 10, 0.22);
+  color: #ffd080;
+}
+
+.am-quality-pill.trial {
+  background: rgba(250, 45, 72, 0.24);
+  color: #ff8e9e;
+}
+
+.am-quality-summary {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--am-surface-2);
+  margin-bottom: 12px;
+}
+
+.am-qs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.am-qs-label {
+  font-size: 13px;
+  color: var(--am-label-2);
+}
+
+.am-qs-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.am-qs-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.am-qs-badge.matched {
+  background: rgba(48, 209, 88, 0.2);
+  color: #7ee89c;
+}
+
+.am-qs-badge.degraded {
+  background: rgba(255, 159, 10, 0.22);
+  color: #ffd080;
+}
+
+.am-qs-badge.trial {
+  background: rgba(250, 45, 72, 0.24);
+  color: #ff8e9e;
+}
+
+.am-qs-meta {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--am-label-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.am-actual-tag {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 159, 10, 0.22);
+  color: #ffd080;
+  vertical-align: middle;
 }
 </style>

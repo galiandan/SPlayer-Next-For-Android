@@ -179,6 +179,7 @@ class MainActivity : AppCompatActivity() {
         window.navigationBarColor = Color.TRANSPARENT
         PlatformHttp.ncmCookie = loadSavedNcmCookie()
         PlatformHttp.ncmQuality = loadSavedNcmQuality()
+        PlatformHttp.ncmAllowFallback = loadSavedNcmAllowFallback()
         requestNotificationPermissionIfNeeded()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -325,6 +326,7 @@ class MainActivity : AppCompatActivity() {
         val json = meta.toWebJson()
         if (item != null) {
             json.put("queueItem", item.toJson())
+            playbackService?.getCurrentQualityInfo()?.let { json.put("qualityInfo", it) }
             val currentCover = json.optString("coverUrl", "")
             if ((currentCover.isBlank() || currentCover == "null" || currentCover.endsWith("/null")) && item.coverUrl.isNotBlank()) {
                 json.put("coverUrl", item.coverUrl)
@@ -478,6 +480,19 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
+    private fun loadSavedNcmAllowFallback(): Boolean {
+        val prefs = getSharedPreferences("splayer_auth", Context.MODE_PRIVATE)
+        return prefs.getBoolean("ncm_allow_fallback", true)
+    }
+
+    private fun saveNcmAllowFallback(enabled: Boolean) {
+        PlatformHttp.ncmAllowFallback = enabled
+        getSharedPreferences("splayer_auth", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("ncm_allow_fallback", enabled)
+            .apply()
+    }
+
     private fun saveNcmCookie(raw: String) {
         val cleaned = raw.trim()
         PlatformHttp.ncmCookie = cleaned
@@ -623,6 +638,7 @@ class MainActivity : AppCompatActivity() {
             obj.put("hasAudioPermission", hasAudioPermission())
             obj.put("ncmLoggedIn", PlatformHttp.ncmCookie.contains("MUSIC_U="))
             obj.put("ncmQuality", PlatformHttp.ncmQuality)
+            obj.put("ncmAllowFallback", PlatformHttp.ncmAllowFallback)
             val svc = playbackService
             if (svc != null) {
                 svc.getCurrentMetadata()?.let { meta ->
@@ -630,6 +646,7 @@ class MainActivity : AppCompatActivity() {
                     val item = svc.getCurrentItem()
                     if (item != null) {
                         trackJson.put("queueItem", item.toJson())
+                        svc.getCurrentQualityInfo()?.let { trackJson.put("qualityInfo", it) }
                         val currentCover = trackJson.optString("coverUrl", "")
                         if ((currentCover.isBlank() || currentCover == "null" || currentCover.endsWith("/null")) && item.coverUrl.isNotBlank()) {
                             trackJson.put("coverUrl", item.coverUrl)
@@ -882,5 +899,13 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getNcmQuality(): String = PlatformHttp.ncmQuality
+
+        @JavascriptInterface
+        fun setNcmAllowFallback(enabled: Boolean) {
+            saveNcmAllowFallback(enabled)
+        }
+
+        @JavascriptInterface
+        fun getNcmAllowFallback(): Boolean = PlatformHttp.ncmAllowFallback
     }
 }

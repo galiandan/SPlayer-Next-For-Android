@@ -44,7 +44,19 @@ export interface NativeTrackMeta {
   embeddedLyric?: string | null;
   externalLyrics?: NativeExternalLyric[];
   queueItem?: MobileQueueItem;
+  qualityInfo?: NativeQualityInfo;
   error?: string;
+}
+
+/** 在线平台真实返回音质与降级信息 */
+export interface NativeQualityInfo {
+  requestedLevel?: string;
+  actualLevel?: string;
+  bitrate?: number;
+  size?: number;
+  isTrial?: boolean;
+  degraded?: boolean;
+  source?: string;
 }
 
 /** 原生层推送的实时播放状态 */
@@ -137,6 +149,8 @@ export interface SPlayerAndroidBridge {
   logoutNcm(): void;
   setNcmQuality(level: string, reloadCurrent: boolean): void;
   getNcmQuality(): string;
+  setNcmAllowFallback(enabled: boolean): void;
+  getNcmAllowFallback(): boolean;
 }
 
 declare global {

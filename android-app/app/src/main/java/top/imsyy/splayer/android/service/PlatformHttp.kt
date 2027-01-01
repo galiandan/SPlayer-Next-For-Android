@@ -13,6 +13,29 @@ import java.util.zip.InflaterInputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
+/** 在线播放直链与服务端真实返回音质信息 */
+data class ResolvedPlayUrl(
+    val url: String,
+    val requestedLevel: String = "",
+    val actualLevel: String = "",
+    val bitrate: Int = 0,
+    val size: Long = 0L,
+    val isTrial: Boolean = false,
+    val degraded: Boolean = false,
+    val source: String = "",
+    val error: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("requestedLevel", requestedLevel)
+        put("actualLevel", actualLevel)
+        put("bitrate", bitrate)
+        put("size", size)
+        put("isTrial", isTrial)
+        put("degraded", degraded)
+        put("source", source)
+    }
+}
+
 /**
  * 原生 HTTP 请求与在线音乐平台（NCM / QM / KG）直链解析、逐字歌词（QRC / KRC）解密工具
  */
@@ -34,7 +57,23 @@ object PlatformHttp {
     @Volatile
     var ncmQuality: String = "lossless"
 
+    /** 无对应音质权限时是否允许自动向下回退 */
+    @Volatile
+    var ncmAllowFallback: Boolean = true
+
     private val NCM_QUALITY_ORDER = listOf("jymaster", "jyeffect", "hires", "lossless", "exhigh", "standard")
+
+    fun ncmLevelLabel(level: String): String = when (level.lowercase()) {
+        "standard" -> "标准"
+        "exhigh" -> "极高"
+        "lossless" -> "无损 FLAC"
+        "hires" -> "Hi-Res"
+        "jyeffect" -> "高清环绕"
+        "jymaster" -> "超清母带"
+        "sky" -> "沉浸环绕"
+        "vivid" -> "臻音全景"
+        else -> level.ifBlank { "未知档位" }
+    }
 
     /** 组装 NCM 请求 Cookie（保留原字段并补齐基础客户端标识） */
     private fun buildNcmCookieHeader(raw: String): String {
@@ -158,27 +197,44 @@ object PlatformHttp {
         return if (plain.contains("[") || plain.contains("<")) plain else ""
     }
 
-    /** 后台直接解析在线平台播放直链（保证息屏自动切歌时无需唤醒 WebView） */
-    fun resolveOnlinePlayUrl(platform: String, id: String, mid: String = "", hash: String = ""): String? {
+    /** 后台直接解析在线平台播放直链与真实音质信息 */
+    fun resolveOnlinePlayInfo(platform: String, id: String, mid: String = "", hash: String = ""): ResolvedPlayUrl {
         return when (platform.lowercase()) {
-            "ncm" -> resolveNcmPlayUrl(id.trim())
-            "qm" -> resolveQmPlayUrl(mid.ifBlank { id })
-            "kg" -> resolveKgPlayUrl(hash.ifBlank { id })
-            else -> null
+            "ncm" -> resolveNcmPlayInfo(id.trim())
+            "qm" -> {
+                val url = resolveQmPlayUrl(mid.ifBlank { id })
+                ResolvedPlayUrl(url = url ?: "", source = "qm", error = if (url == null) "无法获取 QM 播放链接" else "")
+            }
+            "kg" -> {
+                val url = resolveKgPlayUrl(hash.ifBlank { id })
+                ResolvedPlayUrl(url = url ?: "", source = "kg", error = if (url == null) "无法获取 KG 播放链接" else "")
+            }
+            else -> ResolvedPlayUrl(url = "", error = "不支持的音源平台")
         }
     }
 
-    /** 解析 NCM 播放直链（已登录按用户音质档位请求 v1 接口并向下回退，未登录回退外链） */
-    private fun resolveNcmPlayUrl(songId: String): String? {
-        if (songId.isBlank()) return null
+    /** 兼容旧调用的纯直链解析方法 */
+    fun resolveOnlinePlayUrl(platform: String, id: String, mid: String = "", hash: String = ""): String? =
+        resolveOnlinePlayInfo(platform, id, mid, hash).url.takeIf { it.isNotBlank() }
+
+    /** 解析 NCM 播放直链（读取真实 level / br / size / freeTrialInfo 并遵循自动降级开关） */
+    private fun resolveNcmPlayInfo(songId: String): ResolvedPlayUrl {
+        val targetQuality = ncmQuality.ifBlank { "lossless" }
+        if (songId.isBlank()) {
+            return ResolvedPlayUrl(url = "", requestedLevel = targetQuality, error = "曲目 ID 为空")
+        }
+        val allowFallback = ncmAllowFallback
         if (ncmCookie.contains("MUSIC_U=")) {
             val headers = JSONObject().apply {
                 put("Referer", "https://music.163.com/")
                 put("Origin", "https://music.163.com")
             }.toString()
-            val startIdx = NCM_QUALITY_ORDER.indexOf(ncmQuality).takeIf { it >= 0 } ?: NCM_QUALITY_ORDER.indexOf("exhigh")
-            val candidates = NCM_QUALITY_ORDER.drop(startIdx)
-            var trialFallback: String? = null
+            val startIdx = NCM_QUALITY_ORDER.indexOf(targetQuality).takeIf { it >= 0 }
+                ?: NCM_QUALITY_ORDER.indexOf("exhigh")
+            val candidates = if (allowFallback) NCM_QUALITY_ORDER.drop(startIdx) else listOf(targetQuality)
+            var trialFallback: ResolvedPlayUrl? = null
+            var rejectedActualLevel = ""
+
             for (level in candidates) {
                 val encodedIds = URLEncoder.encode("[$songId]", "UTF-8")
                 val apiUrl =
@@ -189,19 +245,57 @@ object PlatformHttp {
                     val json = JSONObject(resp.optString("body"))
                     val item = json.optJSONArray("data")?.optJSONObject(0) ?: continue
                     val rawUrl = if (item.isNull("url")) "" else item.optString("url", "")
-                    if (rawUrl.startsWith("http")) {
-                        val safeUrl = rawUrl.replaceFirst("http://", "https://")
-                        val isTrial = !item.isNull("freeTrialInfo") && item.optJSONObject("freeTrialInfo") != null
-                        if (!isTrial) return safeUrl
-                        if (trialFallback == null) trialFallback = safeUrl
+                    if (!rawUrl.startsWith("http")) continue
+                    val safeUrl = rawUrl.replaceFirst("http://", "https://")
+                    val actualLevel = if (item.isNull("level")) level else item.optString("level", level).ifBlank { level }
+                    val br = item.optInt("br", 0)
+                    val size = item.optLong("size", 0L)
+                    val isTrial = !item.isNull("freeTrialInfo") && item.optJSONObject("freeTrialInfo") != null
+                    val reqIdx = NCM_QUALITY_ORDER.indexOf(targetQuality)
+                    val actIdx = NCM_QUALITY_ORDER.indexOf(actualLevel)
+                    val degraded = if (reqIdx >= 0 && actIdx >= 0) actIdx > reqIdx else actualLevel != targetQuality
+
+                    // 关闭自动降级时，若服务端仍强行返回了更低档位则拒接并明确告知用户
+                    if (!allowFallback && degraded) {
+                        rejectedActualLevel = actualLevel
+                        continue
                     }
+
+                    val resolved = ResolvedPlayUrl(
+                        url = safeUrl,
+                        requestedLevel = targetQuality,
+                        actualLevel = actualLevel,
+                        bitrate = br,
+                        size = size,
+                        isTrial = isTrial,
+                        degraded = degraded,
+                        source = "v1",
+                    )
+                    if (!isTrial) return resolved
+                    if (trialFallback == null) trialFallback = resolved
                 } catch (_: Exception) {
                     // 尝试下一档音质
                 }
             }
             if (trialFallback != null) return trialFallback
+            if (!allowFallback) {
+                val hint = if (rejectedActualLevel.isNotBlank()) {
+                    "当前账号无法播放「${ncmLevelLabel(targetQuality)}」（服务端仅返回「${ncmLevelLabel(rejectedActualLevel)}」），可开启自动降级或切换音质"
+                } else {
+                    "当前账号无「${ncmLevelLabel(targetQuality)}」播放权限，可开启自动降级或切换音质"
+                }
+                return ResolvedPlayUrl(url = "", requestedLevel = targetQuality, source = "v1", error = hint)
+            }
         }
-        return "https://music.163.com/song/media/outer/url?id=$songId.mp3"
+        return ResolvedPlayUrl(
+            url = "https://music.163.com/song/media/outer/url?id=$songId.mp3",
+            requestedLevel = targetQuality,
+            actualLevel = "standard",
+            bitrate = 128000,
+            isTrial = false,
+            degraded = targetQuality != "standard",
+            source = "outer",
+        )
     }
 
     private fun resolveQmPlayUrl(songMid: String): String? {

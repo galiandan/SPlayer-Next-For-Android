@@ -133,6 +133,9 @@ class PlaybackService : Service() {
     private var currentItem: QueueItem? = null
 
     @Volatile
+    private var currentQualityInfo: JSONObject? = null
+
+    @Volatile
     private var userVolume: Float = 1.0f
 
     @Volatile
@@ -427,30 +430,35 @@ class PlaybackService : Service() {
             return
         }
         currentItem = item
+        var resolvedInfo: ResolvedPlayUrl? = null
         val resolvedSource = when (item.source.lowercase()) {
             "local", "url" -> item.path
             "ncm", "qm", "kg" -> {
                 if (item.path.startsWith("http")) {
                     item.path
                 } else {
-                    PlatformHttp.resolveOnlinePlayUrl(
+                    val info = PlatformHttp.resolveOnlinePlayInfo(
                         item.source,
                         item.songId,
                         item.songMid,
                         item.songHash
-                    ) ?: ""
+                    )
+                    resolvedInfo = info
+                    info.url
                 }
             }
             else -> item.path
         }
 
         if (resolvedSource.isBlank()) {
-            val msg = "无法获取「${item.title}」的播放链接（可能为 VIP 或无版权）"
+            val msg = resolvedInfo?.error?.takeIf { it.isNotBlank() }
+                ?: "无法获取「${item.title}」的播放链接（可能为 VIP 或无版权）"
             onError?.invoke(msg)
             onTrackChanged?.invoke(TrackMetadata(ok = false, error = msg), item)
             return
         }
 
+        currentQualityInfo = resolvedInfo?.toJson()
         requestAudioFocus()
         val raw = NativeAudioEngine.nativeLoad(handle, resolvedSource, true)
         val parsed = TrackMetadata.fromJson(raw)
@@ -518,12 +526,12 @@ class PlaybackService : Service() {
         val resumePos = snap.position.coerceAtLeast(0.0)
         val wasPlaying = snap.isPlaying
         scope.launch {
-            val resolved = PlatformHttp.resolveOnlinePlayUrl("ncm", item.songId, item.songMid, item.songHash) ?: ""
-            if (resolved.isBlank()) {
-                onError?.invoke("切换音质失败，未能获取播放链接")
+            val info = PlatformHttp.resolveOnlinePlayInfo("ncm", item.songId, item.songMid, item.songHash)
+            if (info.url.isBlank()) {
+                onError?.invoke(info.error.ifBlank { "切换音质失败，未能获取播放链接" })
                 return@launch
             }
-            val raw = NativeAudioEngine.nativeLoad(handle, resolved, wasPlaying)
+            val raw = NativeAudioEngine.nativeLoad(handle, info.url, wasPlaying)
             val parsed = TrackMetadata.fromJson(raw)
             if (!parsed.ok) {
                 onError?.invoke(parsed.error ?: "切换音质失败")
@@ -532,6 +540,7 @@ class PlaybackService : Service() {
             if (resumePos > 1.0) {
                 NativeAudioEngine.nativeSeek(handle, resumePos)
             }
+            currentQualityInfo = info.toJson()
             val merged = parsed.copy(
                 title = item.title.ifBlank { parsed.title },
                 artist = item.artist.ifBlank { parsed.artist },
@@ -658,6 +667,8 @@ class PlaybackService : Service() {
 
     fun getCurrentMetadata(): TrackMetadata? = currentMetadata
     fun getCurrentItem(): QueueItem? = currentItem
+
+    fun getCurrentQualityInfo(): JSONObject? = currentQualityInfo
 
     fun getFft(): FloatArray? {
         val handle = engineHandle.get()
