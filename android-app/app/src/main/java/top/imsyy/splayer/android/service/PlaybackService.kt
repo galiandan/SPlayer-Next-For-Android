@@ -155,6 +155,7 @@ class PlaybackService : Service() {
     // 回调至 Activity/WebView
     var onTrackChanged: ((TrackMetadata, QueueItem?) -> Unit)? = null
     var onQueueChanged: ((JSONObject) -> Unit)? = null
+    var onStateChanged: ((PlayerSnapshot) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
 
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -501,12 +502,58 @@ class PlaybackService : Service() {
         }
     }
 
+    private fun pushStateSnapshot(): PlayerSnapshot {
+        val snap = getSnapshot()
+        onStateChanged?.invoke(snap)
+        return snap
+    }
+
+    /** 切换 NCM 音质后按原进度热重载当前曲目 */
+    fun reloadCurrentNcm() {
+        val item = currentItem ?: return
+        if (!item.source.equals("ncm", ignoreCase = true)) return
+        val handle = engineHandle.get()
+        if (handle == 0L) return
+        val snap = getSnapshot()
+        val resumePos = snap.position.coerceAtLeast(0.0)
+        val wasPlaying = snap.isPlaying
+        scope.launch {
+            val resolved = PlatformHttp.resolveOnlinePlayUrl("ncm", item.songId, item.songMid, item.songHash) ?: ""
+            if (resolved.isBlank()) {
+                onError?.invoke("切换音质失败，未能获取播放链接")
+                return@launch
+            }
+            val raw = NativeAudioEngine.nativeLoad(handle, resolved, wasPlaying)
+            val parsed = TrackMetadata.fromJson(raw)
+            if (!parsed.ok) {
+                onError?.invoke(parsed.error ?: "切换音质失败")
+                return@launch
+            }
+            if (resumePos > 1.0) {
+                NativeAudioEngine.nativeSeek(handle, resumePos)
+            }
+            val merged = parsed.copy(
+                title = item.title.ifBlank { parsed.title },
+                artist = item.artist.ifBlank { parsed.artist },
+                album = item.album.ifBlank { parsed.album },
+                coverFileName = parsed.coverFileName?.takeIf { it.isNotBlank() && it != "null" },
+                duration = if (parsed.duration > 0.0) parsed.duration else item.duration,
+            )
+            currentMetadata = merged
+            updateMediaSessionMetadata(merged)
+            updatePlaybackState()
+            pushStateSnapshot()
+            onTrackChanged?.invoke(merged, item)
+        }
+    }
+
     fun play() {
         val handle = engineHandle.get()
         if (handle == 0L) return
-        requestAudioFocus()
         scope.launch {
+            requestAudioFocus()
             val ok = NativeAudioEngine.nativePlay(handle)
+            pushStateSnapshot()
             updatePlaybackState()
             if (ok) {
                 currentMetadata?.let { promoteForeground(buildNotification(it, true)) }
@@ -519,6 +566,7 @@ class PlaybackService : Service() {
         if (handle == 0L) return
         scope.launch {
             NativeAudioEngine.nativePause(handle)
+            pushStateSnapshot()
             updatePlaybackState()
             currentMetadata?.let {
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -533,6 +581,7 @@ class PlaybackService : Service() {
         scope.launch {
             NativeAudioEngine.nativeStop(handle)
             abandonAudioFocus()
+            pushStateSnapshot()
             updatePlaybackState()
             ServiceCompat.stopForeground(this@PlaybackService, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
@@ -543,6 +592,7 @@ class PlaybackService : Service() {
         if (handle == 0L) return
         scope.launch {
             NativeAudioEngine.nativeSeek(handle, positionSec)
+            pushStateSnapshot()
             updatePlaybackState()
         }
     }

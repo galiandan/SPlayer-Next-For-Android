@@ -30,6 +30,12 @@ object PlatformHttp {
     @Volatile
     var ncmCookie: String = ""
 
+    /** 持久化的 NCM 目标音质档位 */
+    @Volatile
+    var ncmQuality: String = "lossless"
+
+    private val NCM_QUALITY_ORDER = listOf("jymaster", "jyeffect", "hires", "lossless", "exhigh", "standard")
+
     /** 组装 NCM 请求 Cookie（保留原字段并补齐基础客户端标识） */
     private fun buildNcmCookieHeader(raw: String): String {
         val base = raw.trim().trimEnd(';')
@@ -162,7 +168,7 @@ object PlatformHttp {
         }
     }
 
-    /** 解析 NCM 播放直链（已登录优先走 v1 高音质接口，未登录或失败回退外链） */
+    /** 解析 NCM 播放直链（已登录按用户音质档位请求 v1 接口并向下回退，未登录回退外链） */
     private fun resolveNcmPlayUrl(songId: String): String? {
         if (songId.isBlank()) return null
         if (ncmCookie.contains("MUSIC_U=")) {
@@ -170,7 +176,10 @@ object PlatformHttp {
                 put("Referer", "https://music.163.com/")
                 put("Origin", "https://music.163.com")
             }.toString()
-            for (level in listOf("exhigh", "standard")) {
+            val startIdx = NCM_QUALITY_ORDER.indexOf(ncmQuality).takeIf { it >= 0 } ?: NCM_QUALITY_ORDER.indexOf("exhigh")
+            val candidates = NCM_QUALITY_ORDER.drop(startIdx)
+            var trialFallback: String? = null
+            for (level in candidates) {
                 val encodedIds = URLEncoder.encode("[$songId]", "UTF-8")
                 val apiUrl =
                     "https://music.163.com/api/song/enhance/player/url/v1?ids=$encodedIds&level=$level&encodeType=flac"
@@ -179,14 +188,18 @@ object PlatformHttp {
                 try {
                     val json = JSONObject(resp.optString("body"))
                     val item = json.optJSONArray("data")?.optJSONObject(0) ?: continue
-                    val playUrl = item.optString("url")
-                    if (playUrl.startsWith("http")) {
-                        return playUrl.replaceFirst("http://", "https://")
+                    val rawUrl = if (item.isNull("url")) "" else item.optString("url", "")
+                    if (rawUrl.startsWith("http")) {
+                        val safeUrl = rawUrl.replaceFirst("http://", "https://")
+                        val isTrial = !item.isNull("freeTrialInfo") && item.optJSONObject("freeTrialInfo") != null
+                        if (!isTrial) return safeUrl
+                        if (trialFallback == null) trialFallback = safeUrl
                     }
                 } catch (_: Exception) {
                     // 尝试下一档音质
                 }
             }
+            if (trialFallback != null) return trialFallback
         }
         return "https://music.163.com/song/media/outer/url?id=$songId.mp3"
     }

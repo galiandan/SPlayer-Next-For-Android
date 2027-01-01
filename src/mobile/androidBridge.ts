@@ -135,6 +135,8 @@ export interface SPlayerAndroidBridge {
   setNcmCookie(cookie: string): void;
   getNcmCookie(): string;
   logoutNcm(): void;
+  setNcmQuality(level: string, reloadCurrent: boolean): void;
+  getNcmQuality(): string;
 }
 
 declare global {

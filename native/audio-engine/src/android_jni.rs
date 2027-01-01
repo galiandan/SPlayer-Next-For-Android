@@ -408,6 +408,8 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
             }));
             // 默认关闭 FFT 以节省功耗，前端开启频谱可视化时再按需启用
             inner.set_fft_enabled(false);
+            // 缩短淡入淡出时长以提升手机端播放/暂停瞬时响应感，同时避免爆音
+            inner.set_fade_duration(60);
             let player = Arc::new(AndroidPlayer {
                 inner: Arc::new(Mutex::new(inner)),
                 ended,

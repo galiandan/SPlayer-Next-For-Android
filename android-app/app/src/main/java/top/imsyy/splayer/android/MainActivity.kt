@@ -79,6 +79,10 @@ class MainActivity : AppCompatActivity() {
             svc.onQueueChanged = { queueJson ->
                 evalJs("window.__SPLAYER_QUEUE__ && window.__SPLAYER_QUEUE__($queueJson);")
             }
+            svc.onStateChanged = { snap ->
+                val fft = if (snap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
+                evalJs("window.__SPLAYER_STATE__ && window.__SPLAYER_STATE__(${snap.toWebJson(fft)});")
+            }
             svc.onError = { message -> pushError(message) }
             pushCurrentTrackAndState()
             if (isUiVisible) {
@@ -89,6 +93,7 @@ class MainActivity : AppCompatActivity() {
         override fun onServiceDisconnected(name: ComponentName?) {
             playbackService?.onTrackChanged = null
             playbackService?.onQueueChanged = null
+            playbackService?.onStateChanged = null
             playbackService?.onError = null
             serviceBound = false
             playbackService = null
@@ -173,6 +178,7 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
         PlatformHttp.ncmCookie = loadSavedNcmCookie()
+        PlatformHttp.ncmQuality = loadSavedNcmQuality()
         requestNotificationPermissionIfNeeded()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -458,6 +464,20 @@ class MainActivity : AppCompatActivity() {
         return prefs.getString("ncm_cookie", "") ?: ""
     }
 
+    private fun loadSavedNcmQuality(): String {
+        val prefs = getSharedPreferences("splayer_auth", Context.MODE_PRIVATE)
+        return prefs.getString("ncm_quality", "lossless") ?: "lossless"
+    }
+
+    private fun saveNcmQuality(level: String) {
+        val cleaned = level.trim().ifBlank { "lossless" }
+        PlatformHttp.ncmQuality = cleaned
+        getSharedPreferences("splayer_auth", Context.MODE_PRIVATE)
+            .edit()
+            .putString("ncm_quality", cleaned)
+            .apply()
+    }
+
     private fun saveNcmCookie(raw: String) {
         val cleaned = raw.trim()
         PlatformHttp.ncmCookie = cleaned
@@ -602,6 +622,7 @@ class MainActivity : AppCompatActivity() {
             obj.put("safeBottom", safeBottomDp)
             obj.put("hasAudioPermission", hasAudioPermission())
             obj.put("ncmLoggedIn", PlatformHttp.ncmCookie.contains("MUSIC_U="))
+            obj.put("ncmQuality", PlatformHttp.ncmQuality)
             val svc = playbackService
             if (svc != null) {
                 svc.getCurrentMetadata()?.let { meta ->
@@ -850,5 +871,16 @@ class MainActivity : AppCompatActivity() {
             }
             evalJs("window.__SPLAYER_NCM_AUTH__ && window.__SPLAYER_NCM_AUTH__(\"\");")
         }
+
+        @JavascriptInterface
+        fun setNcmQuality(level: String, reloadCurrent: Boolean) {
+            saveNcmQuality(level)
+            if (reloadCurrent) {
+                playbackService?.reloadCurrentNcm()
+            }
+        }
+
+        @JavascriptInterface
+        fun getNcmQuality(): String = PlatformHttp.ncmQuality
     }
 }

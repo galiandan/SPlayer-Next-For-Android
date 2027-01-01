@@ -43,7 +43,16 @@ import MobileIcon from "./MobileIcon.vue";
 type TabKey = "library" | "discover" | "search" | "account";
 type LibraryView = "songs" | "albums" | "artists" | "folders";
 type PowerMode = "eco" | "balanced" | "vivid";
-type DrawerKind = "none" | "queue" | "dsp" | "lyric" | "url" | "more" | "cookie";
+type DrawerKind = "none" | "queue" | "dsp" | "lyric" | "url" | "more" | "cookie" | "quality";
+
+const NCM_QUALITY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
+  { key: "standard", label: "标准", desc: "128 kbps · 省流量" },
+  { key: "exhigh", label: "极高", desc: "320 kbps · 均衡" },
+  { key: "lossless", label: "无损 FLAC", desc: "CD 级音质" },
+  { key: "hires", label: "Hi-Res", desc: "高解析度无损" },
+  { key: "jyeffect", label: "高清环绕", desc: "空间环绕声" },
+  { key: "jymaster", label: "超清母带", desc: "最高母带级音质" },
+];
 
 const POWER_MODE_KEY = "splayer_mobile_power_mode";
 const LIBRARY_CACHE_KEY = "splayer_mobile_library_v1";
@@ -169,6 +178,10 @@ let lastLyricTrackKey = "";
 // 设置子页面与 NCM 账号状态
 const showSettingsPage = ref(false);
 const ncmLoggedIn = ref(false);
+const ncmQuality = ref("lossless");
+const ncmQualityLabel = computed(
+  () => NCM_QUALITY_OPTIONS.find((q) => q.key === ncmQuality.value)?.label ?? "无损 FLAC",
+);
 const ncmProfile = ref<NcmProfile | null>(null);
 const ncmPlaylists = shallowRef<NcmUserPlaylist[]>([]);
 const loadingAccount = ref(false);
@@ -793,9 +806,21 @@ const applyTrackMeta = (meta: NativeTrackMeta): void => {
   void resolveTrackLyric(meta);
 };
 
+let pendingPlayState: "playing" | "paused" | null = null;
+let pendingPlayUntil = 0;
+
 const applyPlaybackState = (snap: NativePlaybackState): void => {
+  const now = performance.now();
+  const effectiveState =
+    pendingPlayState && now < pendingPlayUntil && snap.state !== pendingPlayState
+      ? pendingPlayState
+      : snap.state;
+  if (pendingPlayState && (snap.state === pendingPlayState || now >= pendingPlayUntil)) {
+    pendingPlayState = null;
+  }
+
   const prevPlaying = playerState.value === "playing";
-  playerState.value = snap.state;
+  playerState.value = effectiveState;
   eqEnabled.value = snap.equalizerEnabled;
   normalizationEnabled.value = snap.normalizationEnabled;
   speed.value = snap.speed || 1;
@@ -809,10 +834,10 @@ const applyPlaybackState = (snap: NativePlaybackState): void => {
   const enginePosMs = Math.max(0, Math.round((snap.position || 0) * 1000));
   if (!isSeekingUi.value) {
     positionMs.value = enginePosMs;
-    const synced = setCurrentTime(enginePosMs, { force: prevPlaying !== (snap.state === "playing") });
+    const synced = setCurrentTime(enginePosMs, { force: prevPlaying !== (effectiveState === "playing") });
     amllRef.value?.setCurrentTime(synced, false);
   }
-  const nowPlaying = snap.state === "playing";
+  const nowPlaying = effectiveState === "playing";
   setPlaying(nowPlaying);
   if (prevPlaying !== nowPlaying) syncFftActive();
 
@@ -896,8 +921,24 @@ const enqueueTrack = (item: MobileQueueItem): void => {
 const togglePlay = (): void => {
   const bridge = getAndroidBridge();
   if (!bridge) return;
-  if (isPlaying.value) bridge.pause();
-  else bridge.play();
+  const nextState: "playing" | "paused" = isPlaying.value ? "paused" : "playing";
+  pendingPlayState = nextState;
+  pendingPlayUntil = performance.now() + 600;
+  playerState.value = nextState;
+  setPlaying(nextState === "playing");
+  syncFftActive();
+  if (nextState === "playing") bridge.play();
+  else bridge.pause();
+};
+
+const selectNcmQuality = (level: string): void => {
+  const changed = ncmQuality.value !== level;
+  ncmQuality.value = level;
+  const shouldReload = changed && currentSource.value === "ncm" && hasTrack.value;
+  getAndroidBridge()?.setNcmQuality(level, shouldReload);
+  activeDrawer.value = "none";
+  const label = NCM_QUALITY_OPTIONS.find((q) => q.key === level)?.label ?? level;
+  showToast(shouldReload ? `已切换为「${label}」，正在重新缓冲…` : `NCM 默认音质已设为「${label}」`);
 };
 
 const skipPrev = (): void => {
@@ -1258,6 +1299,7 @@ onMounted(() => {
         safeBottom?: number;
         hasAudioPermission?: boolean;
         ncmLoggedIn?: boolean;
+        ncmQuality?: string;
         track?: NativeTrackMeta | null;
         queue?: NativeQueueState | null;
         state?: NativePlaybackState | null;
@@ -1266,6 +1308,9 @@ onMounted(() => {
       if (typeof parsed.safeBottom === "number") safeBottom.value = parsed.safeBottom;
       if (typeof parsed.hasAudioPermission === "boolean") {
         hasAudioPermission.value = parsed.hasAudioPermission;
+      }
+      if (typeof parsed.ncmQuality === "string" && parsed.ncmQuality) {
+        ncmQuality.value = parsed.ncmQuality;
       }
       if (parsed.ncmLoggedIn) {
         ncmLoggedIn.value = true;
@@ -1859,6 +1904,18 @@ onUnmounted(() => {
             </div>
           </div>
 
+          <div class="am-group-label">在线音质</div>
+          <div class="am-inset-group">
+            <button class="am-table-row btn last" @click="activeDrawer = 'quality'">
+              <span class="am-table-label">NCM 播放音质</span>
+              <span class="am-row-right-val">
+                <span>{{ ncmQualityLabel }}</span>
+                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+              </span>
+            </button>
+          </div>
+          <p class="am-group-footer">账号无对应档位权限时会自动向下回退，确保正常播放</p>
+
           <div class="am-group-label">资料库与工具</div>
           <div class="am-inset-group">
             <button class="am-table-row btn" @click="triggerScan">
@@ -2078,29 +2135,32 @@ onUnmounted(() => {
     </div>
 
     <!-- ==================== Apple Music 悬浮磨砂 Mini Player ==================== -->
-    <div
-      v-if="hasTrack && !playerExpanded"
-      class="am-mini-player"
-      :style="{ bottom: `${58 + Math.max(0, safeBottom)}px` }"
-      @click="playerExpanded = true"
-    >
-      <div class="am-mini-cover">
-        <img v-if="coverUrl" :src="coverUrl" alt="" />
-        <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
+    <Transition name="mini-slide">
+      <div
+        v-if="hasTrack && !playerExpanded"
+        class="am-mini-player"
+        :style="{ bottom: `${58 + Math.max(0, safeBottom)}px` }"
+        @click="playerExpanded = true"
+      >
+        <div class="am-mini-cover">
+          <img v-if="coverUrl" :src="coverUrl" alt="" />
+          <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
+        </div>
+        <div class="am-mini-text">
+          <div class="am-mini-title">{{ loadingTrack ? "正在加载…" : title }}</div>
+          <div class="am-mini-artist">{{ rawArtist || artist }}</div>
+        </div>
+        <button class="am-mini-btn" title="播放/暂停" @click.stop="togglePlay">
+          <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="20" />
+        </button>
+        <button class="am-mini-btn" title="下一曲" @click.stop="skipNext">
+          <MobileIcon name="next" :size="21" />
+        </button>
+        <div class="am-mini-progress">
+          <div class="am-mini-progress-fill" :style="{ width: `${progressPercent}%` }" />
+        </div>
       </div>
-      <div class="am-mini-text">
-        <div class="am-mini-title">{{ loadingTrack ? "正在加载…" : title }}</div>
-      </div>
-      <button class="am-mini-btn" title="播放/暂停" @click.stop="togglePlay">
-        <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="20" />
-      </button>
-      <button class="am-mini-btn" title="下一曲" @click.stop="skipNext">
-        <MobileIcon name="next" :size="22" />
-      </button>
-      <div class="am-mini-progress">
-        <div class="am-mini-progress-fill" :style="{ width: `${progressPercent}%` }" />
-      </div>
-    </div>
+    </Transition>
 
     <!-- ==================== Apple Music 底部磨砂 Tab 栏 ==================== -->
     <nav class="am-tab-bar" :style="{ paddingBottom: `${safeBottom}px` }">
@@ -2178,70 +2238,73 @@ onUnmounted(() => {
             </header>
           </div>
 
-          <!-- 舞台 A：Apple Music 经典大封面模式 -->
-          <main v-if="playerCenterMode === 'cover'" class="am-np-cover-stage">
-            <div class="am-np-art-slot" @click="playerCenterMode = 'lyric'">
-              <div class="am-np-art-frame" :class="{ playing: isPlaying }">
-                <img v-if="coverUrl" :src="coverUrl" alt="" class="am-np-art-img" />
-                <div v-else class="am-np-art-img placeholder">
-                  <MobileIcon name="music" :size="76" />
+          <Transition name="stage-fade" mode="out-in">
+            <!-- 舞台 A：Apple Music 经典大封面模式 -->
+            <main v-if="playerCenterMode === 'cover'" key="cover" class="am-np-cover-stage">
+              <div class="am-np-art-slot" @click="playerCenterMode = 'lyric'">
+                <div class="am-np-art-frame" :class="{ playing: isPlaying }">
+                  <img v-if="coverUrl" :src="coverUrl" alt="" class="am-np-art-img" />
+                  <div v-else class="am-np-art-img placeholder">
+                    <MobileIcon name="music" :size="76" />
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div class="am-np-info-bar">
-              <div class="am-np-info-text" @click="playerCenterMode = 'lyric'">
-                <div class="am-np-title">{{ loadingTrack ? "正在加载…" : title }}</div>
-                <div class="am-np-artist">{{ artist }}</div>
+              <div class="am-np-info-bar">
+                <div class="am-np-info-text" @click="playerCenterMode = 'lyric'">
+                  <div class="am-np-title">{{ loadingTrack ? "正在加载…" : title }}</div>
+                  <div class="am-np-artist">{{ artist }}</div>
+                </div>
+                <button class="am-np-circle-btn" title="更多" @click="activeDrawer = 'more'">
+                  <MobileIcon name="more" :size="18" />
+                </button>
               </div>
-              <button class="am-np-circle-btn" title="更多" @click="activeDrawer = 'more'">
-                <MobileIcon name="more" :size="18" />
-              </button>
-            </div>
-          </main>
+            </main>
 
-          <!-- 舞台 B：AMLL 逐字歌词模式 -->
-          <main
-            v-else
-            class="am-np-lyric-stage"
-            @touchstart.passive="onLyricTouchStart"
-            @touchmove.passive="onLyricTouchMove"
-            @touchend.passive="onLyricTouchEnd"
-            @touchcancel.passive="onLyricTouchEnd"
-            @wheel.passive="onLyricWheel"
-          >
-            <AMLLLyrics
-              v-if="lyricLines.length > 0"
-              ref="amllRef"
-              :lyric-lines="lyricLines"
-              :playing="isPlaying"
-              :align-position="0.34"
-              :enable-blur="enableLyricBlur"
-              :show-translation="showTranslation"
-              :show-romanization="showRomanization"
-              :show-word-romanization="showRomanization"
-              :initial-time="positionMs"
-              @seek="handleLyricSeek"
-            />
-            <div v-else class="am-np-empty-lyric">
-              <div class="am-np-empty-title">
-                {{ matchingLyric ? "正在匹配逐字歌词…" : "暂无歌词" }}
+            <!-- 舞台 B：AMLL 逐字歌词模式 -->
+            <main
+              v-else
+              key="lyric"
+              class="am-np-lyric-stage"
+              @touchstart.passive="onLyricTouchStart"
+              @touchmove.passive="onLyricTouchMove"
+              @touchend.passive="onLyricTouchEnd"
+              @touchcancel.passive="onLyricTouchEnd"
+              @wheel.passive="onLyricWheel"
+            >
+              <AMLLLyrics
+                v-if="lyricLines.length > 0"
+                ref="amllRef"
+                :lyric-lines="lyricLines"
+                :playing="isPlaying"
+                :align-position="0.34"
+                :enable-blur="enableLyricBlur"
+                :show-translation="showTranslation"
+                :show-romanization="showRomanization"
+                :show-word-romanization="showRomanization"
+                :initial-time="positionMs"
+                @seek="handleLyricSeek"
+              />
+              <div v-else class="am-np-empty-lyric">
+                <div class="am-np-empty-title">
+                  {{ matchingLyric ? "正在匹配逐字歌词…" : "暂无歌词" }}
+                </div>
+                <div class="am-np-empty-actions">
+                  <button class="am-np-ghost-btn" @click="openLyricSheet">选择在线歌词</button>
+                </div>
               </div>
-              <div class="am-np-empty-actions">
-                <button class="am-np-ghost-btn" @click="openLyricSheet">选择在线歌词</button>
-              </div>
-            </div>
 
-            <Transition name="fade">
-              <button
-                v-if="showReturnToCurrent && lyricLines.length > 0"
-                class="am-return-btn"
-                @click="returnToCurrentLyric"
-              >
-                回到当前歌词
-              </button>
-            </Transition>
-          </main>
+              <Transition name="fade">
+                <button
+                  v-if="showReturnToCurrent && lyricLines.length > 0"
+                  class="am-return-btn"
+                  @click="returnToCurrentLyric"
+                >
+                  回到当前歌词
+                </button>
+              </Transition>
+            </main>
+          </Transition>
 
           <!-- 底部统一控制区（极简 Apple Music 比例） -->
           <footer class="am-np-dock">
@@ -2267,7 +2330,13 @@ onUnmounted(() => {
               </div>
               <div class="am-time-row">
                 <span>{{ formatTime(displayPositionMs) }}</span>
-                <span v-if="qualityBadgeText" class="am-quality-pill">{{ qualityBadgeText }}</span>
+                <button
+                  class="am-quality-pill"
+                  @click="activeDrawer = 'quality'"
+                >
+                  {{ qualityBadgeText || ncmQualityLabel }}
+                  <span v-if="currentSource === 'ncm'" class="am-pill-caret">▾</span>
+                </button>
                 <span>-{{ formatTime(remainingMs) }}</span>
               </div>
             </div>
@@ -2334,88 +2403,104 @@ onUnmounted(() => {
     </Transition>
 
     <!-- 弹层遮罩 -->
-    <div v-if="activeDrawer !== 'none'" class="am-backdrop" @click="activeDrawer = 'none'" />
+    <Transition name="fade">
+      <div v-if="activeDrawer !== 'none'" class="am-backdrop" @click="activeDrawer = 'none'" />
+    </Transition>
 
-    <!-- 待播清单抽屉 -->
-    <section
-      v-if="activeDrawer === 'queue'"
-      class="am-sheet scrollable"
-      :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
-    >
-      <div class="am-sheet-handle" />
-      <div class="am-sheet-head">
-        <div>
-          <h3 class="am-sheet-title">待播清单</h3>
-          <p class="am-sheet-sub">{{ queueItems.length }} 首歌曲</p>
-        </div>
-        <button class="am-text-red-btn" @click="getAndroidBridge()?.clearQueue()">清空</button>
-      </div>
-      <div v-if="queueItems.length === 0" class="am-status-note">队列为空</div>
-      <div
-        v-for="(item, idx) in queueItems"
-        :key="`${item.id}_${idx}`"
-        class="am-track-row"
-        :class="{ current: idx === currentIndex }"
-        @click="getAndroidBridge()?.playQueueIndex(idx); activeDrawer = 'none'"
+    <Transition name="drawer-pop">
+      <!-- 待播清单抽屉 -->
+      <section
+        v-if="activeDrawer === 'queue'"
+        key="queue"
+        class="am-sheet scrollable"
+        :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
       >
-        <div class="am-row-art sm">
-          <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
-          <MobileIcon v-else name="music" :size="16" class="am-art-placeholder-icon" />
+        <div class="am-sheet-handle" />
+        <div class="am-sheet-head">
+          <div>
+            <h3 class="am-sheet-title">待播清单</h3>
+            <p class="am-sheet-sub">{{ queueItems.length }} 首歌曲</p>
+          </div>
+          <button class="am-text-red-btn" @click="getAndroidBridge()?.clearQueue()">清空</button>
         </div>
-        <div class="am-track-body">
-          <div class="am-track-title">{{ item.title }}</div>
-          <div class="am-track-sub">{{ item.artist }} · {{ platformLabel(item.source) }}</div>
-        </div>
-        <button class="am-row-action" title="移除" @click.stop="getAndroidBridge()?.removeQueueIndex(idx)">
-          <MobileIcon name="close" :size="15" />
-        </button>
-      </div>
-    </section>
-
-    <!-- 更多菜单抽屉（仅保留播放页内高频有效项） -->
-    <section
-      v-if="activeDrawer === 'more'"
-      class="am-sheet"
-      :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
-    >
-      <div class="am-sheet-handle" />
-      <div class="am-more-header">
-        <div class="am-row-art">
-          <img v-if="coverUrl" :src="coverUrl" alt="" />
-          <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
-        </div>
-        <div class="am-track-body">
-          <div class="am-track-title">{{ title }}</div>
-          <div class="am-track-sub">{{ artist }}</div>
-        </div>
-      </div>
-      <div class="am-inset-group compact">
-        <button class="am-table-row btn" @click="openLyricSheet">
-          <span class="am-table-label">歌词与在线匹配</span>
-          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-        </button>
-        <button
-          v-if="canRestoreOriginalLyric"
-          class="am-table-row btn"
-          @click="restoreOriginalLyric(); activeDrawer = 'none'"
+        <div v-if="queueItems.length === 0" class="am-status-note">队列为空</div>
+        <div
+          v-for="(item, idx) in queueItems"
+          :key="`${item.id}_${idx}`"
+          class="am-track-row"
+          :class="{ current: idx === currentIndex }"
+          @click="getAndroidBridge()?.playQueueIndex(idx); activeDrawer = 'none'"
         >
-          <span class="am-table-label red">恢复原歌词</span>
-          <MobileIcon name="undo" :size="17" class="am-chevron red" />
-        </button>
-        <button class="am-table-row btn" @click="activeDrawer = 'dsp'">
-          <span class="am-table-label">音效与功耗</span>
-          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-        </button>
-        <button class="am-table-row btn last" @click="activeDrawer = 'queue'">
-          <span class="am-table-label">待播清单</span>
-          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-        </button>
-      </div>
-    </section>
+          <div class="am-row-art sm">
+            <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
+            <MobileIcon v-else name="music" :size="16" class="am-art-placeholder-icon" />
+          </div>
+          <div class="am-track-body">
+            <div class="am-track-title">{{ item.title }}</div>
+            <div class="am-track-sub">{{ item.artist }} · {{ platformLabel(item.source) }}</div>
+          </div>
+          <div v-if="idx === currentIndex" class="am-eq-bars" :class="{ paused: !isPlaying }">
+            <span /><span /><span />
+          </div>
+          <button class="am-row-action" title="移除" @click.stop="getAndroidBridge()?.removeQueueIndex(idx)">
+            <MobileIcon name="close" :size="15" />
+          </button>
+        </div>
+      </section>
 
-    <!-- 歌词候选匹配与回滚抽屉 -->
-    <section
-      v-if="activeDrawer === 'lyric'"
+      <!-- 更多菜单抽屉（仅保留播放页内高频有效项） -->
+      <section
+        v-else-if="activeDrawer === 'more'"
+        key="more"
+        class="am-sheet"
+        :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
+      >
+        <div class="am-sheet-handle" />
+        <div class="am-more-header">
+          <div class="am-row-art">
+            <img v-if="coverUrl" :src="coverUrl" alt="" />
+            <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
+          </div>
+          <div class="am-track-body">
+            <div class="am-track-title">{{ title }}</div>
+            <div class="am-track-sub">{{ artist }}</div>
+          </div>
+        </div>
+        <div class="am-inset-group compact">
+          <button class="am-table-row btn" @click="activeDrawer = 'quality'">
+            <span class="am-table-label">NCM 播放音质</span>
+            <span class="am-row-right-val">
+              <span>{{ ncmQualityLabel }}</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </span>
+          </button>
+          <button class="am-table-row btn" @click="openLyricSheet">
+            <span class="am-table-label">歌词与在线匹配</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <button
+            v-if="canRestoreOriginalLyric"
+            class="am-table-row btn"
+            @click="restoreOriginalLyric(); activeDrawer = 'none'"
+          >
+            <span class="am-table-label red">恢复原歌词</span>
+            <MobileIcon name="undo" :size="17" class="am-chevron red" />
+          </button>
+          <button class="am-table-row btn" @click="activeDrawer = 'dsp'">
+            <span class="am-table-label">音效与功耗</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <button class="am-table-row btn last" @click="activeDrawer = 'queue'">
+            <span class="am-table-label">待播清单</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+        </div>
+      </section>
+
+      <!-- 歌词候选匹配与回滚抽屉 -->
+      <section
+        v-else-if="activeDrawer === 'lyric'"
+        key="lyric"
       class="am-sheet scrollable"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
@@ -2504,7 +2589,8 @@ onUnmounted(() => {
 
     <!-- NCM Cookie 手动导入抽屉 -->
     <section
-      v-if="activeDrawer === 'cookie'"
+      v-else-if="activeDrawer === 'cookie'"
+      key="cookie"
       class="am-sheet"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
@@ -2519,9 +2605,43 @@ onUnmounted(() => {
       <button class="am-solid-btn full" @click="submitManualNcmCookie">保存并同步账号</button>
     </section>
 
+    <!-- NCM 音质选择抽屉 -->
+    <section
+      v-else-if="activeDrawer === 'quality'"
+      key="quality"
+      class="am-sheet"
+      :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
+    >
+      <div class="am-sheet-handle" />
+      <div class="am-sheet-head">
+        <div>
+          <h3 class="am-sheet-title">NCM 播放音质</h3>
+          <p class="am-sheet-sub">
+            {{ ncmLoggedIn ? "切换后立即对当前 NCM 曲目按原进度重新加载" : "登录后可解锁无损 / Hi-Res / 母带音质" }}
+          </p>
+        </div>
+      </div>
+      <div class="am-inset-group compact">
+        <button
+          v-for="(opt, idx) in NCM_QUALITY_OPTIONS"
+          :key="opt.key"
+          class="am-table-row btn quality-row"
+          :class="{ last: idx === NCM_QUALITY_OPTIONS.length - 1, selected: ncmQuality === opt.key }"
+          @click="selectNcmQuality(opt.key)"
+        >
+          <div class="am-quality-item-text">
+            <span class="am-table-label" :class="{ red: ncmQuality === opt.key }">{{ opt.label }}</span>
+            <span class="am-quality-desc">{{ opt.desc }}</span>
+          </div>
+          <span v-if="ncmQuality === opt.key" class="am-check-dot">✓</span>
+        </button>
+      </div>
+    </section>
+
     <!-- 直链输入抽屉 -->
     <section
-      v-if="activeDrawer === 'url'"
+      v-else-if="activeDrawer === 'url'"
+      key="url"
       class="am-sheet"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
@@ -2541,7 +2661,8 @@ onUnmounted(() => {
 
     <!-- DSP + 功耗抽屉 -->
     <section
-      v-if="activeDrawer === 'dsp'"
+      v-else-if="activeDrawer === 'dsp'"
+      key="dsp"
       class="am-sheet scrollable"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
@@ -2625,6 +2746,7 @@ onUnmounted(() => {
         </button>
       </div>
     </section>
+    </Transition>
 
     <!-- 轻量 Apple 风格 Toast -->
     <Transition name="fade">
@@ -4528,5 +4650,315 @@ button {
   font-size: 13px;
   color: var(--am-label-2);
   line-height: 1.45;
+}
+
+/* ==================== 旗舰质感精修与微交互动效 ==================== */
+/* 封面 0.5px 内描边：防止暗色专辑封面与纯黑底色融成一片 */
+.am-album-art-wrap,
+.am-editorial-art-wrap,
+.am-hero-art-wrap,
+.am-row-art,
+.am-mini-cover,
+.am-np-thumb,
+.am-np-art-frame {
+  position: relative;
+}
+
+.am-album-art-wrap::after,
+.am-editorial-art-wrap::after,
+.am-hero-art-wrap::after,
+.am-row-art::after,
+.am-mini-cover::after,
+.am-np-thumb::after,
+.am-np-art-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+}
+
+/* 资料库分类图标容器微质感 */
+.am-cat-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: rgba(250, 45, 72, 0.14);
+  color: var(--am-red);
+}
+
+.am-category-row {
+  transition: background 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.am-category-row:active {
+  transform: scale(0.985);
+}
+
+/* 卡片与按钮统一弹性按压反馈 */
+.am-album-card,
+.am-editorial-card,
+.am-browse-tile,
+.am-shortcut-card,
+.am-tint-btn,
+.am-neutral-btn,
+.am-solid-btn,
+.am-np-circle-btn,
+.am-mini-player,
+.am-tab-item {
+  transition:
+    transform 0.16s cubic-bezier(0.22, 1, 0.36, 1),
+    background 0.18s ease,
+    opacity 0.18s ease;
+}
+
+.am-editorial-card:active {
+  transform: scale(0.975);
+}
+
+.am-shortcut-card {
+  position: relative;
+  overflow: hidden;
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.36),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
+}
+
+.am-shortcut-card::after {
+  content: "";
+  position: absolute;
+  top: -28px;
+  right: -28px;
+  width: 96px;
+  height: 96px;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.18) 0%, transparent 72%);
+  pointer-events: none;
+}
+
+.am-shortcut-card:active {
+  transform: scale(0.96);
+}
+
+.am-tint-btn:active,
+.am-neutral-btn:active,
+.am-solid-btn:active {
+  transform: scale(0.97);
+}
+
+.am-tab-item:active svg {
+  transform: scale(0.88);
+}
+
+.am-tab-item svg {
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 搜索浏览类别瓷砖：微光泽 + 右下角唱片水印 */
+.am-browse-tile {
+  position: relative;
+  overflow: hidden;
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.38),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
+}
+
+.am-browse-tile::after {
+  content: "";
+  position: absolute;
+  right: -18px;
+  bottom: -24px;
+  width: 72px;
+  height: 72px;
+  border-radius: 999px;
+  border: 14px solid rgba(255, 255, 255, 0.13);
+  pointer-events: none;
+}
+
+.am-browse-label {
+  position: relative;
+  z-index: 1;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.25);
+}
+
+/* Mini Player 双行排版与高光磨砂边缘 */
+.am-mini-player {
+  background: rgba(34, 34, 38, 0.88);
+  backdrop-filter: blur(26px) saturate(190%);
+  -webkit-backdrop-filter: blur(26px) saturate(190%);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.55),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.18);
+}
+
+.am-mini-player:active {
+  transform: scale(0.982);
+}
+
+.am-mini-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.am-mini-artist {
+  font-size: 11.5px;
+  line-height: 1.25;
+  color: rgba(235, 235, 245, 0.6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.am-mini-progress-fill {
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.48), rgba(255, 255, 255, 0.82));
+}
+
+/* 播放页封面弹性缩放与可点击品质徽章 */
+.am-np-art-frame {
+  transition:
+    transform 0.38s cubic-bezier(0.18, 1.24, 0.34, 1),
+    box-shadow 0.38s ease;
+}
+
+.am-quality-pill {
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2.5px 8px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.15);
+  color: rgba(255, 255, 255, 0.88);
+  transition: background 0.15s ease, transform 0.14s ease;
+}
+
+.am-quality-pill:active {
+  background: rgba(255, 255, 255, 0.28);
+  transform: scale(0.94);
+}
+
+.am-pill-caret {
+  font-size: 9px;
+  opacity: 0.72;
+}
+
+/* 列表行右侧值与音质选择样式 */
+.am-row-right-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 15px;
+  color: var(--am-label-2);
+}
+
+.am-table-row.quality-row {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+.am-quality-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.am-quality-desc {
+  font-size: 12px;
+  color: var(--am-label-2);
+}
+
+.am-check-dot {
+  color: var(--am-red);
+  font-size: 17px;
+  font-weight: 700;
+}
+
+/* 纯 CSS 播放中跳动音柱（暂停自动静止，零 JS 开销） */
+.am-eq-bars {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-shrink: 0;
+  margin-right: 4px;
+}
+
+.am-eq-bars span {
+  width: 3px;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--am-red);
+  transform-origin: bottom;
+  animation: eq-bounce 0.85s ease-in-out infinite;
+}
+
+.am-eq-bars span:nth-child(2) {
+  animation-delay: -0.28s;
+}
+
+.am-eq-bars span:nth-child(3) {
+  animation-delay: -0.56s;
+}
+
+.am-eq-bars.paused span {
+  animation-play-state: paused;
+  transform: scaleY(0.28);
+}
+
+@keyframes eq-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+/* 页面与弹层过渡动画 */
+.mini-slide-enter-active,
+.mini-slide-leave-active {
+  transition:
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.22s ease;
+}
+
+.mini-slide-enter-from,
+.mini-slide-leave-to {
+  transform: translateY(20px) scale(0.96);
+  opacity: 0;
+}
+
+.stage-fade-enter-active,
+.stage-fade-leave-active {
+  transition:
+    opacity 0.22s ease,
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.stage-fade-enter-from {
+  opacity: 0;
+  transform: scale(0.97);
+}
+
+.stage-fade-leave-to {
+  opacity: 0;
+  transform: scale(0.985);
+}
+
+.drawer-pop-enter-active,
+.drawer-pop-leave-active {
+  transition:
+    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.22s ease;
+}
+
+.drawer-pop-enter-from,
+.drawer-pop-leave-to {
+  transform: translateY(100%);
+  opacity: 0.85;
 }
 </style>
