@@ -62,7 +62,6 @@ class MainActivity : AppCompatActivity() {
             val binder = service as PlaybackService.LocalBinder
             playbackService = binder.getService()
             serviceBound = true
-            playbackService?.setFftEnabled(isUiVisible)
             pushCurrentTrackAndState()
             if (isUiVisible) {
                 startPolling()
@@ -111,13 +110,20 @@ class MainActivity : AppCompatActivity() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             val svc = playbackService
+            var nextDelay = 1000L
             if (svc != null && isUiVisible && webReady) {
                 val snap = svc.getSnapshot()
-                val fft = if (snap.isPlaying) svc.getFft() else null
+                val wantFft = snap.isPlaying && svc.isFftEnabled()
+                val fft = if (wantFft) svc.getFft() else null
                 evalJs("window.__SPLAYER_STATE__ && window.__SPLAYER_STATE__(${snap.toWebJson(fft)});")
+                nextDelay = when {
+                    wantFft -> 80L
+                    snap.isPlaying -> 350L
+                    else -> 1000L
+                }
             }
             if (isUiVisible) {
-                uiHandler.postDelayed(this, 100L)
+                uiHandler.postDelayed(this, nextDelay)
             }
         }
     }
@@ -194,7 +200,6 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         isUiVisible = true
         webView.onResume()
-        playbackService?.setFftEnabled(true)
         if (playbackService != null && webReady) {
             startPolling()
         }
@@ -234,7 +239,7 @@ class MainActivity : AppCompatActivity() {
         if (!webReady) return
         svc.getCurrentMetadata()?.let { pushTrack(it) }
         val snap = svc.getSnapshot()
-        val fft = if (snap.isPlaying) svc.getFft() else null
+        val fft = if (snap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
         evalJs("window.__SPLAYER_STATE__ && window.__SPLAYER_STATE__(${snap.toWebJson(fft)});")
     }
 
@@ -393,7 +398,7 @@ class MainActivity : AppCompatActivity() {
             if (svc != null) {
                 svc.getCurrentMetadata()?.let { obj.put("track", it.toWebJson()) }
                 val snap = svc.getSnapshot()
-                val fft = if (snap.isPlaying) svc.getFft() else null
+                val fft = if (snap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
                 obj.put("state", snap.toWebJson(fft))
             }
             return obj.toString()
@@ -476,6 +481,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setFftEnabled(enabled: Boolean) {
             playbackService?.setFftEnabled(enabled)
+            if (isUiVisible && webReady) {
+                uiHandler.post { startPolling() }
+            }
         }
     }
 }

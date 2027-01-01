@@ -20,9 +20,13 @@ import {
   type NativeTrackMeta,
 } from "./androidBridge";
 
+type PowerMode = "eco" | "balanced" | "vivid";
+const POWER_MODE_KEY = "splayer_mobile_power_mode";
+const LYRIC_RETURN_DELAY_MS = 3500;
+
 const settings = useSettingsStore();
 
-// 安全区（由 Android WindowInsets 注入）
+// 安全区（由 Android WindowInsets 注入，单位 CSS dp）
 const safeTop = ref(0);
 const safeBottom = ref(0);
 
@@ -41,20 +45,95 @@ const durationMs = ref(0);
 const isSeekingUi = ref(false);
 const seekPreviewMs = ref(0);
 
+// 功耗模式（默认 eco 省电：静态封面氛围背景 + 关闭逐行模糊 + 按需关闭频谱）
+const loadSavedPowerMode = (): PowerMode => {
+  try {
+    const raw = localStorage.getItem(POWER_MODE_KEY);
+    if (raw === "eco" || raw === "balanced" || raw === "vivid") return raw;
+  } catch {
+    // 忽略存储异常
+  }
+  return "eco";
+};
+const powerMode = ref<PowerMode>(loadSavedPowerMode());
+const showSpectrum = ref(powerMode.value !== "eco");
+const bgEngine = ref<PlayerBgRenderer>("mesh");
+
+const useWebglBg = computed(() => powerMode.value !== "eco");
+const bgFps = computed(() => (powerMode.value === "vivid" ? 30 : 12));
+const bgScale = computed(() => (powerMode.value === "vivid" ? 0.45 : 0.28));
+
 // 歌词状态
 const amllRef = ref<InstanceType<typeof AMLLLyrics> | null>(null);
 const lyricLines = shallowRef<LyricLine[]>([]);
 const lyricSourceLabel = ref("");
 const lyricWordTimed = ref(false);
+const showTranslation = ref(true);
+const showRomanization = ref(true);
+const enableLyricBlur = ref(powerMode.value === "vivid");
+
+// 歌词手动滑动后自动回弹到当前行
+const showReturnToCurrent = ref(false);
+let isTouchingLyrics = false;
+let lyricReturnTimer: ReturnType<typeof setTimeout> | null = null;
+
+const clearLyricReturnTimer = (): void => {
+  if (lyricReturnTimer !== null) {
+    clearTimeout(lyricReturnTimer);
+    lyricReturnTimer = null;
+  }
+};
+
+/** 立即将歌词滚动回当前播放行 */
+const returnToCurrentLyric = (): void => {
+  clearLyricReturnTimer();
+  showReturnToCurrent.value = false;
+  const player = amllRef.value?.lyricPlayer;
+  if (!player) return;
+  player.resetScroll();
+  player.setCurrentTime(getCurrentTime(), true);
+};
+
+/** 安排滑动结束后自动回弹定时器 */
+const scheduleLyricReturn = (): void => {
+  if (lyricLines.value.length === 0) return;
+  clearLyricReturnTimer();
+  showReturnToCurrent.value = true;
+  if (isTouchingLyrics) return;
+  lyricReturnTimer = setTimeout(() => {
+    lyricReturnTimer = null;
+    if (!isTouchingLyrics) {
+      returnToCurrentLyric();
+    }
+  }, LYRIC_RETURN_DELAY_MS);
+};
+
+const onLyricTouchStart = (): void => {
+  isTouchingLyrics = true;
+  clearLyricReturnTimer();
+};
+
+const onLyricTouchMove = (): void => {
+  if (lyricLines.value.length > 0) {
+    showReturnToCurrent.value = true;
+  }
+};
+
+const onLyricTouchEnd = (): void => {
+  isTouchingLyrics = false;
+  if (showReturnToCurrent.value) {
+    scheduleLyricReturn();
+  }
+};
+
+const onLyricWheel = (): void => {
+  scheduleLyricReturn();
+};
 
 // 界面视图与弹层
 const activeDrawer = ref<"none" | "dsp" | "source" | "lyric">("none");
 const urlInput = ref("");
 const pasteLyricInput = ref("");
-const showTranslation = ref(true);
-const showRomanization = ref(true);
-const enableLyricBlur = ref(true);
-const bgEngine = ref<PlayerBgRenderer>("mesh");
 
 // DSP 状态
 const eqEnabled = ref(false);
@@ -71,14 +150,54 @@ const EQ_PRESETS: Array<{ name: string; gains: number[] }> = [
   { name: "ACG", gains: [3, 2, 0, -1, 1, 2, 3, 4, 3, 2] },
 ];
 
-// FFT 频谱绘制
+// FFT 频谱绘制（按需启停 + 节流至 ~20fps + 缓存渐变）
 const spectrumCanvas = ref<HTMLCanvasElement | null>(null);
 const smoothLevels = new Float32Array(28);
 let latestFft: number[] = [];
 let spectrumRaf = 0;
+let lastSpectrumDrawAt = 0;
+let cachedGradient: CanvasGradient | null = null;
+let cachedGradientHeight = 0;
 
 const isPlaying = computed(() => playerState.value === "playing");
 const displayPositionMs = computed(() => (isSeekingUi.value ? seekPreviewMs.value : positionMs.value));
+
+const syncFftActive = (): void => {
+  const active = showSpectrum.value && isPlaying.value && !document.hidden;
+  getAndroidBridge()?.setFftEnabled(active);
+  if (active && spectrumRaf === 0) {
+    lastSpectrumDrawAt = 0;
+    spectrumRaf = requestAnimationFrame(drawSpectrum);
+  } else if (!active && spectrumRaf !== 0) {
+    cancelAnimationFrame(spectrumRaf);
+    spectrumRaf = 0;
+  }
+};
+
+const applyPowerMode = (mode: PowerMode): void => {
+  powerMode.value = mode;
+  try {
+    localStorage.setItem(POWER_MODE_KEY, mode);
+  } catch {
+    // 忽略存储异常
+  }
+  if (mode === "eco") {
+    showSpectrum.value = false;
+    enableLyricBlur.value = false;
+  } else if (mode === "balanced") {
+    showSpectrum.value = false;
+    enableLyricBlur.value = false;
+  } else {
+    showSpectrum.value = true;
+    enableLyricBlur.value = true;
+  }
+  syncFftActive();
+};
+
+const toggleSpectrum = (): void => {
+  showSpectrum.value = !showSpectrum.value;
+  syncFftActive();
+};
 
 const formatTime = (ms: number): string => {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -96,6 +215,8 @@ const applyRawLyric = (raw: string, label: string, hintedFormat?: string): boole
     const parsed = parseLyric({ content: trimmed, format: detected });
     const lines = Array.isArray(parsed?.lines) ? parsed.lines : [];
     if (lines.length === 0) return false;
+    clearLyricReturnTimer();
+    showReturnToCurrent.value = false;
     lyricLines.value = lines;
     lyricWordTimed.value = hasWordTiming(lines);
     lyricSourceLabel.value = `${label}${lyricWordTimed.value ? " · 逐字" : " · 逐行"}`;
@@ -113,6 +234,8 @@ const pickBestTrackLyric = (meta: NativeTrackMeta): void => {
   lyricLines.value = [];
   lyricSourceLabel.value = "";
   lyricWordTimed.value = false;
+  clearLyricReturnTimer();
+  showReturnToCurrent.value = false;
 
   const rank = (fmt: string): number => {
     const lower = fmt.toLowerCase();
@@ -200,7 +323,11 @@ const applyPlaybackState = (snap: NativePlaybackState): void => {
     const synced = setCurrentTime(enginePosMs, { force: prevPlaying !== (snap.state === "playing") });
     amllRef.value?.setCurrentTime(synced, false);
   }
-  setPlaying(snap.state === "playing");
+  const nowPlaying = snap.state === "playing";
+  setPlaying(nowPlaying);
+  if (prevPlaying !== nowPlaying) {
+    syncFftActive();
+  }
 
   if (Array.isArray(snap.fft)) {
     latestFft = snap.fft;
@@ -227,23 +354,28 @@ const handleSeekStart = (): void => {
 };
 
 const handleSeekInput = (e: Event): void => {
-  const value = Number((e.target as HTMLInputElement).value);
-  seekPreviewMs.value = value;
+  seekPreviewMs.value = Number((e.target as HTMLInputElement).value);
 };
 
 const handleSeekEnd = (): void => {
   const targetMs = seekPreviewMs.value;
   isSeekingUi.value = false;
   positionMs.value = targetMs;
+  clearLyricReturnTimer();
+  showReturnToCurrent.value = false;
   setSeeking(false);
   setCurrentTime(targetMs, { force: true });
+  amllRef.value?.lyricPlayer?.resetScroll();
   amllRef.value?.setCurrentTime(targetMs, true);
   getAndroidBridge()?.seek(targetMs);
 };
 
 const handleLyricSeek = (timeMs: number): void => {
+  clearLyricReturnTimer();
+  showReturnToCurrent.value = false;
   positionMs.value = timeMs;
   setCurrentTime(timeMs, { force: true });
+  amllRef.value?.lyricPlayer?.resetScroll();
   amllRef.value?.setCurrentTime(timeMs, true);
   getAndroidBridge()?.seek(timeMs);
 };
@@ -318,34 +450,44 @@ const updatePitch = (e: Event): void => {
   getAndroidBridge()?.setPitch(val);
 };
 
-/** 轻量 Canvas 频谱动画循环 */
-const drawSpectrum = (): void => {
-  const canvas = spectrumCanvas.value;
-  if (canvas && !document.hidden) {
-    const ctx = canvas.getContext("2d");
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const width = canvas.clientWidth;
-    const height = canvas.clientHeight;
-    if (width > 0 && height > 0) {
-      if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
-        canvas.width = Math.round(width * dpr);
-        canvas.height = Math.round(height * dpr);
-      }
-      if (ctx) {
+/** 轻量 Canvas 频谱动画循环：仅播放+开启+前台时运行，节流至 ~20fps */
+const drawSpectrum = (timestamp: number): void => {
+  spectrumRaf = 0;
+  if (!showSpectrum.value || !isPlaying.value || document.hidden) return;
+
+  if (timestamp - lastSpectrumDrawAt >= 48) {
+    lastSpectrumDrawAt = timestamp;
+    const canvas = spectrumCanvas.value;
+    if (canvas) {
+      const ctx = canvas.getContext("2d");
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      if (width > 0 && height > 0 && ctx) {
+        const targetW = Math.round(width * dpr);
+        const targetH = Math.round(height * dpr);
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+          cachedGradient = null;
+        }
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, width, height);
+        if (!cachedGradient || cachedGradientHeight !== height) {
+          cachedGradient = ctx.createLinearGradient(0, height, 0, 0);
+          cachedGradient.addColorStop(0, "rgba(255, 255, 255, 0.25)");
+          cachedGradient.addColorStop(1, "rgba(255, 255, 255, 0.85)");
+          cachedGradientHeight = height;
+        }
+        ctx.fillStyle = cachedGradient;
+
         const count = smoothLevels.length;
         const step = Math.max(1, Math.floor(latestFft.length / count));
         const gap = 3;
         const barW = Math.max(2, (width - gap * (count - 1)) / count);
-        const grad = ctx.createLinearGradient(0, height, 0, 0);
-        grad.addColorStop(0, "rgba(255, 255, 255, 0.25)");
-        grad.addColorStop(1, "rgba(255, 255, 255, 0.85)");
-        ctx.fillStyle = grad;
-
         for (let i = 0; i < count; i++) {
           let target = 0.06;
-          if (isPlaying.value && latestFft.length > 0) {
+          if (latestFft.length > 0) {
             let sum = 0;
             const start = i * step;
             const end = Math.min(latestFft.length, start + step);
@@ -353,13 +495,9 @@ const drawSpectrum = (): void => {
             const avg = end > start ? sum / (end - start) : 0;
             target = Math.min(1, Math.max(0.06, avg * 2.4));
           }
-          smoothLevels[i] = smoothLevels[i] * 0.72 + target * 0.28;
+          smoothLevels[i] = smoothLevels[i] * 0.65 + target * 0.35;
           const barH = Math.max(2, smoothLevels[i] * height);
-          const x = i * (barW + gap);
-          const y = height - barH;
-          ctx.beginPath();
-          ctx.roundRect(x, y, barW, barH, 2);
-          ctx.fill();
+          ctx.fillRect(i * (barW + gap), height - barH, barW, barH);
         }
       }
     }
@@ -367,8 +505,12 @@ const drawSpectrum = (): void => {
   spectrumRaf = requestAnimationFrame(drawSpectrum);
 };
 
+const onVisibilityChange = (): void => {
+  syncFftActive();
+};
+
 onMounted(() => {
-  // 注册原生事件回调
+  document.addEventListener("visibilitychange", onVisibilityChange);
   window.__SPLAYER_SAFE_AREA__ = (topPx: number, bottomPx: number) => {
     safeTop.value = Math.max(0, topPx);
     safeBottom.value = Math.max(0, bottomPx);
@@ -385,7 +527,6 @@ onMounted(() => {
   };
   window.__SPLAYER_STATE__ = (payload: NativePlaybackState) => applyPlaybackState(payload);
 
-  // 拉取初始快照
   const rawInit = getAndroidBridge()?.getInitialState();
   if (rawInit) {
     try {
@@ -403,12 +544,16 @@ onMounted(() => {
       console.warn("[mobile] 解析初始状态失败:", err);
     }
   }
-
-  spectrumRaf = requestAnimationFrame(drawSpectrum);
+  syncFftActive();
 });
 
 onUnmounted(() => {
-  cancelAnimationFrame(spectrumRaf);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+  clearLyricReturnTimer();
+  if (spectrumRaf !== 0) {
+    cancelAnimationFrame(spectrumRaf);
+    spectrumRaf = 0;
+  }
   delete window.__SPLAYER_SAFE_AREA__;
   delete window.__SPLAYER_TRACK__;
   delete window.__SPLAYER_LYRIC__;
@@ -418,18 +563,20 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="mobile-root">
-    <!-- 复用原版 AMLL 流体渐变背景 -->
+  <div class="mobile-root" :class="{ 'eco-mode': powerMode === 'eco' }">
+    <!-- 背景层：省电模式使用纯静态封面柔光层（0fps 零 WebGL 开销），均衡/流畅模式使用原版 AMLL 流光背景 -->
     <div class="bg-layer">
       <BackgroundRender
+        v-if="useWebglBg"
         :album="coverUrl || undefined"
         :playing="isPlaying"
         :has-lyric="lyricLines.length > 0"
         :render-engine="bgEngine"
-        :fps="30"
-        :render-scale="0.45"
+        :fps="bgFps"
+        :render-scale="bgScale"
         :enable-beat="false"
       />
+      <img v-else-if="coverUrl" :src="coverUrl" alt="" class="static-cover-bg" decoding="async" />
       <div class="bg-scrim" />
     </div>
 
@@ -441,7 +588,7 @@ onUnmounted(() => {
         paddingBottom: `${Math.max(14, safeBottom)}px`,
       }"
     >
-      <!-- 顶部曲目头（Apple Music 风格紧凑布局） -->
+      <!-- 顶部曲目头 -->
       <header class="track-header">
         <div class="cover-box" @click="activeDrawer = 'source'">
           <img v-if="coverUrl" :src="coverUrl" alt="cover" class="cover-img" />
@@ -457,7 +604,7 @@ onUnmounted(() => {
         </div>
         <div class="header-actions">
           <button class="icon-btn" title="歌词" @click="activeDrawer = 'lyric'">词</button>
-          <button class="icon-btn" title="音效与设置" @click="activeDrawer = 'dsp'">EQ</button>
+          <button class="icon-btn" title="音效与功耗" @click="activeDrawer = 'dsp'">EQ</button>
         </div>
       </header>
 
@@ -467,8 +614,15 @@ onUnmounted(() => {
         <span class="error-close">×</span>
       </div>
 
-      <!-- 中央原版 AMLL 逐字歌词舞台 -->
-      <main class="lyric-stage">
+      <!-- 中央原版 AMLL 逐字歌词舞台（支持滑动后 3.5 秒自动回弹 + 一键回到当前） -->
+      <main
+        class="lyric-stage"
+        @touchstart.passive="onLyricTouchStart"
+        @touchmove.passive="onLyricTouchMove"
+        @touchend.passive="onLyricTouchEnd"
+        @touchcancel.passive="onLyricTouchEnd"
+        @wheel.passive="onLyricWheel"
+      >
         <AMLLLyrics
           v-if="lyricLines.length > 0"
           ref="amllRef"
@@ -492,11 +646,21 @@ onUnmounted(() => {
             <button class="pill-btn" @click="activeDrawer = 'source'">输入直链</button>
           </div>
         </div>
+
+        <Transition name="fade">
+          <button
+            v-if="showReturnToCurrent && lyricLines.length > 0"
+            class="return-current-btn"
+            @click="returnToCurrentLyric"
+          >
+            回到当前歌词
+          </button>
+        </Transition>
       </main>
 
-      <!-- 底部频谱 + 进度 + 控制栏 -->
+      <!-- 底部频谱（按需渲染） + 进度 + 控制栏 -->
       <footer class="controls-dock">
-        <canvas ref="spectrumCanvas" class="spectrum-canvas" />
+        <canvas v-if="showSpectrum" ref="spectrumCanvas" class="spectrum-canvas" />
 
         <div class="seek-row">
           <span class="time-text">{{ formatTime(displayPositionMs) }}</span>
@@ -580,14 +744,48 @@ onUnmounted(() => {
       <button class="pill-btn primary full-btn" @click="handlePasteLyric">应用粘贴的歌词</button>
     </section>
 
-    <!-- Rust DSP + AMLL 设置弹层 -->
+    <!-- Rust DSP + 功耗与视觉设置弹层 -->
     <section
       v-if="activeDrawer === 'dsp'"
       class="drawer-sheet drawer-scroll"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
       <div class="drawer-handle" />
-      <h3 class="drawer-title">Rust DSP 与视觉效果</h3>
+      <h3 class="drawer-title">功耗与 Rust DSP 设置</h3>
+
+      <div class="param-block">
+        <div class="param-label">渲染功耗模式</div>
+        <div class="preset-row">
+          <button
+            class="preset-btn"
+            :class="{ active: powerMode === 'eco' }"
+            @click="applyPowerMode('eco')"
+          >
+            省电（静态）
+          </button>
+          <button
+            class="preset-btn"
+            :class="{ active: powerMode === 'balanced' }"
+            @click="applyPowerMode('balanced')"
+          >
+            均衡（12fps）
+          </button>
+          <button
+            class="preset-btn"
+            :class="{ active: powerMode === 'vivid' }"
+            @click="applyPowerMode('vivid')"
+          >
+            流畅（30fps）
+          </button>
+        </div>
+      </div>
+
+      <div class="switch-row" @click="toggleSpectrum">
+        <span>底部 FFT 频谱可视化</span>
+        <span class="chip" :class="{ on: showSpectrum }">
+          {{ showSpectrum ? "已开启" : "已关闭" }}
+        </span>
+      </div>
 
       <div class="switch-row" @click="toggleNormalization">
         <span>响度均衡（Normalization）</span>
@@ -653,7 +851,7 @@ onUnmounted(() => {
         />
       </div>
 
-      <div class="param-block">
+      <div v-if="useWebglBg" class="param-block">
         <div class="param-label">流光背景引擎</div>
         <div class="preset-row">
           <button
@@ -713,13 +911,31 @@ body,
   position: absolute;
   inset: 0;
   z-index: 0;
+  overflow: hidden;
   background: radial-gradient(circle at 20% 20%, #26294a 0%, #10121c 55%, #08090f 100%);
+}
+
+/* 省电模式：单张静态封面柔光层，只在切歌时渲染一次，稳态零 GPU 着色循环 */
+.static-cover-bg {
+  position: absolute;
+  inset: -12%;
+  width: 124%;
+  height: 124%;
+  object-fit: cover;
+  filter: blur(52px) saturate(1.35) brightness(0.62);
+  pointer-events: none;
+  transform: translateZ(0);
 }
 
 .bg-scrim {
   position: absolute;
   inset: 0;
-  background: linear-gradient(180deg, rgba(0, 0, 0, 0.25) 0%, rgba(0, 0, 0, 0.14) 45%, rgba(0, 0, 0, 0.55) 100%);
+  background: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 0.28) 0%,
+    rgba(0, 0, 0, 0.16) 45%,
+    rgba(0, 0, 0, 0.6) 100%
+  );
   pointer-events: none;
 }
 
@@ -821,11 +1037,10 @@ body,
   height: 36px;
   border: none;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.16);
   color: #fff;
   font-size: 12px;
   font-weight: 700;
-  backdrop-filter: blur(12px);
 }
 
 .error-banner {
@@ -857,6 +1072,32 @@ body,
   font-weight: 700;
   mask-image: linear-gradient(180deg, transparent 0%, #000 7%, #000 90%, transparent 100%);
   -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 7%, #000 90%, transparent 100%);
+}
+
+.return-current-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 5;
+  padding: 6px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(22, 25, 36, 0.78);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.2s ease;
+}
+
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
 }
 
 .empty-lyric {
@@ -955,11 +1196,10 @@ body,
   height: 38px;
   padding: 0 16px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.14);
   color: #fff;
   font-size: 13px;
-  backdrop-filter: blur(12px);
 }
 
 .drawer-backdrop {
@@ -975,8 +1215,7 @@ body,
   right: 0;
   bottom: 0;
   z-index: 21;
-  background: rgba(22, 25, 36, 0.92);
-  backdrop-filter: blur(28px);
+  background: rgba(22, 25, 36, 0.96);
   border-top-left-radius: 22px;
   border-top-right-radius: 22px;
   border-top: 1px solid rgba(255, 255, 255, 0.14);
@@ -1084,7 +1323,7 @@ body,
 .preset-row {
   display: flex;
   gap: 8px;
-  margin: 12px 0;
+  margin: 10px 0;
   flex-wrap: wrap;
 }
 

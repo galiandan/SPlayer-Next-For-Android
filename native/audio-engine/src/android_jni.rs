@@ -398,7 +398,8 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
                 PlayerEvent::StateChanged { state } => info!(?state, "播放状态切换"),
                 other => info!(?other, "播放器事件"),
             }));
-            inner.set_fft_enabled(true);
+            // 默认关闭 FFT 以节省功耗，前端开启频谱可视化时再按需启用
+            inner.set_fft_enabled(false);
             let player = Arc::new(AndroidPlayer {
                 inner: Arc::new(Mutex::new(inner)),
             });

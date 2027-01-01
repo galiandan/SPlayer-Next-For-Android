@@ -59,6 +59,9 @@ class PlaybackService : Service() {
 
     @Volatile
     private var userVolume: Float = 1.0f
+
+    @Volatile
+    private var fftEnabled: Boolean = false
     private var noisyReceiverRegistered = false
 
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -261,11 +264,14 @@ class PlaybackService : Service() {
     }
 
     fun setFftEnabled(enabled: Boolean) {
+        fftEnabled = enabled
         val handle = engineHandle.get()
         if (handle != 0L) {
             NativeAudioEngine.nativeSetFftEnabled(handle, enabled)
         }
     }
+
+    fun isFftEnabled(): Boolean = fftEnabled
 
     fun getSnapshot(): PlayerSnapshot {
         val handle = engineHandle.get()
