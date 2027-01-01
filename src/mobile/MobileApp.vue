@@ -42,6 +42,17 @@ const POWER_MODE_KEY = "splayer_mobile_power_mode";
 const LIBRARY_CACHE_KEY = "splayer_mobile_library_v1";
 const LYRIC_RETURN_DELAY_MS = 3500;
 
+const BROWSE_CATEGORIES: Array<{ label: string; keyword: string; gradient: string }> = [
+  { label: "华语流行", keyword: "华语流行", gradient: "linear-gradient(135deg, #fa2d48 0%, #9b1634 100%)" },
+  { label: "欧美热歌", keyword: "欧美流行", gradient: "linear-gradient(135deg, #5856d6 0%, #242168 100%)" },
+  { label: "日韩精选", keyword: "J-POP", gradient: "linear-gradient(135deg, #ff6b6b 0%, #c43d6b 100%)" },
+  { label: "轻音乐", keyword: "纯音乐 轻音乐", gradient: "linear-gradient(135deg, #32ade6 0%, #155389 100%)" },
+  { label: "摇滚现场", keyword: "摇滚", gradient: "linear-gradient(135deg, #ff9500 0%, #a43700 100%)" },
+  { label: "电子舞曲", keyword: "电子音乐", gradient: "linear-gradient(135deg, #30d158 0%, #0d6931 100%)" },
+  { label: "治愈民谣", keyword: "民谣", gradient: "linear-gradient(135deg, #bf5af2 0%, #582089 100%)" },
+  { label: "ACG 原声", keyword: "动漫原声", gradient: "linear-gradient(135deg, #ff375f 0%, #5e24b2 100%)" },
+];
+
 const settings = useSettingsStore();
 
 // 安全区（由 Android WindowInsets 注入，单位 CSS dp）
@@ -51,16 +62,19 @@ const safeBottom = ref(0);
 // 顶层导航与全屏播放器状态
 const activeTab = ref<TabKey>("library");
 const playerExpanded = ref(false);
-const playerCenterMode = ref<"lyric" | "cover">("lyric");
+const playerCenterMode = ref<"lyric" | "cover">("cover");
 const activeDrawer = ref<DrawerKind>("none");
 
 // 权限与本地曲库（复用 Rust scanner.rs）
 const hasAudioPermission = ref(false);
 const scanning = ref(false);
+const librarySubOpen = ref(false);
 const libraryView = ref<LibraryView>("songs");
 const libraryTracks = shallowRef<MobileQueueItem[]>([]);
 const selectedGroupKey = ref<string | null>(null);
 const selectedGroupTitle = ref("");
+const selectedGroupSubtitle = ref("");
+const selectedGroupCover = ref("");
 
 // 发现页（NCM 推荐歌单）
 const playlists = shallowRef<OnlinePlaylist[]>([]);
@@ -74,6 +88,7 @@ const searchQuery = ref("");
 const searchPlatform = ref<"all" | OnlinePlatform>("all");
 const searchResults = shallowRef<MobileQueueItem[]>([]);
 const searching = ref(false);
+const hasSearched = ref(false);
 
 // 播放队列与当前播放状态
 const queueItems = shallowRef<MobileQueueItem[]>([]);
@@ -82,7 +97,8 @@ const repeatMode = ref<"list" | "one" | "off">("list");
 const shuffleMode = ref<"off" | "on">("off");
 
 const title = ref("未在播放");
-const artist = ref("从曲库或搜索选择一首歌");
+const artist = ref("从资料库或搜索选择一首歌");
+const rawArtist = ref("");
 const album = ref("");
 const coverUrl = ref("");
 const currentSource = ref<string>("");
@@ -168,11 +184,19 @@ const currentQueueItem = computed(() =>
   currentIndex.value >= 0 ? queueItems.value[currentIndex.value] ?? null : null,
 );
 
-/** 曲库分组（专辑 / 歌手 / 文件夹） */
-const libraryGroups = computed(() => {
-  const mode = libraryView.value;
-  if (mode === "songs") return [];
-  const map = new Map<string, { key: string; title: string; subtitle: string; coverUrl: string; tracks: MobileQueueItem[] }>();
+const libraryViewTitle = computed(() => {
+  if (libraryView.value === "songs") return "歌曲";
+  if (libraryView.value === "albums") return "专辑";
+  if (libraryView.value === "artists") return "歌手";
+  return "文件夹";
+});
+
+/** 构造曲库分组 */
+const buildGroups = (mode: Exclude<LibraryView, "songs">) => {
+  const map = new Map<
+    string,
+    { key: string; title: string; subtitle: string; coverUrl: string; tracks: MobileQueueItem[] }
+  >();
   for (const t of libraryTracks.value) {
     let key = "";
     let groupTitle = "";
@@ -200,11 +224,36 @@ const libraryGroups = computed(() => {
     }
   }
   return Array.from(map.values()).sort((a, b) => b.tracks.length - a.tracks.length);
+};
+
+const albumGroups = computed(() => buildGroups("albums"));
+const artistGroups = computed(() => buildGroups("artists"));
+const folderGroups = computed(() => buildGroups("folders"));
+
+const libraryGroups = computed(() => {
+  if (libraryView.value === "albums") return albumGroups.value;
+  if (libraryView.value === "artists") return artistGroups.value;
+  if (libraryView.value === "folders") return folderGroups.value;
+  return [];
 });
+
+/** 资料库首页“最近添加”网格（优先显示独立专辑，否则展示单曲） */
+const recentAlbums = computed(() => albumGroups.value.slice(0, 12));
 
 const activeGroupTracks = computed(() => {
   if (!selectedGroupKey.value) return [];
   return libraryGroups.value.find((g) => g.key === selectedGroupKey.value)?.tracks ?? [];
+});
+
+/** 发现页横向精选轮播与下方推荐网格 */
+const heroPlaylists = computed(() => playlists.value.slice(0, 6));
+const gridPlaylists = computed(() => (playlists.value.length > 6 ? playlists.value.slice(6) : playlists.value));
+
+/** 播放页时间条中央的极简品质徽章 */
+const qualityBadgeText = computed(() => {
+  if (formatBadge.value) return formatBadge.value;
+  if (lyricSourceLabel.value) return lyricSourceLabel.value;
+  return "";
 });
 
 const showToast = (msg: string): void => {
@@ -213,7 +262,7 @@ const showToast = (msg: string): void => {
   toastTimer = setTimeout(() => {
     toastText.value = "";
     toastTimer = null;
-  }, 2400);
+  }, 2200);
 };
 
 const formatTime = (ms: number): string => {
@@ -237,6 +286,44 @@ const platformLabel = (source: string): string => {
   if (source === "kg") return "KG";
   if (source === "local") return "本地";
   return "";
+};
+
+const openLibraryCategory = (view: LibraryView): void => {
+  libraryView.value = view;
+  selectedGroupKey.value = null;
+  librarySubOpen.value = true;
+};
+
+const openLibraryGroup = (group: {
+  key: string;
+  title: string;
+  subtitle: string;
+  coverUrl: string;
+}): void => {
+  selectedGroupKey.value = group.key;
+  selectedGroupTitle.value = group.title;
+  selectedGroupSubtitle.value = group.subtitle;
+  selectedGroupCover.value = group.coverUrl;
+  librarySubOpen.value = true;
+};
+
+const openRecentAlbum = (group: {
+  key: string;
+  title: string;
+  subtitle: string;
+  coverUrl: string;
+}): void => {
+  libraryView.value = "albums";
+  openLibraryGroup(group);
+};
+
+const handleLibraryBack = (): void => {
+  if (selectedGroupKey.value) {
+    selectedGroupKey.value = null;
+    if (libraryView.value === "albums" && !librarySubOpen.value) return;
+    return;
+  }
+  librarySubOpen.value = false;
 };
 
 const clearLyricReturnTimer = (): void => {
@@ -314,8 +401,12 @@ const toggleSpectrum = (): void => {
   syncFftActive();
 };
 
-/** 合并译文/音译到逐字歌词行（简易按时间戳最近邻对齐） */
-const mergeAuxLrc = (lines: LyricLine[], rawAux: string | undefined, field: "translatedLyric" | "romanLyric"): void => {
+/** 合并译文/音译到逐字歌词行（按时间戳最近邻对齐） */
+const mergeAuxLrc = (
+  lines: LyricLine[],
+  rawAux: string | undefined,
+  field: "translatedLyric" | "romanLyric",
+): void => {
   if (!rawAux?.trim()) return;
   try {
     const auxParsed = parseLyric({ content: rawAux, format: "lrc" });
@@ -358,7 +449,7 @@ const applyRawLyric = (
     clearLyricReturnTimer();
     showReturnToCurrent.value = false;
     lyricLines.value = lines;
-    lyricSourceLabel.value = `${label}${hasWordTiming(lines) ? " · 逐字" : " · 逐行"}`;
+    lyricSourceLabel.value = `${label}${hasWordTiming(lines) ? " · 逐字" : ""}`;
     amllRef.value?.setCurrentTime(getCurrentTime(), true);
     return true;
   } catch (err) {
@@ -379,7 +470,6 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
   clearLyricReturnTimer();
   showReturnToCurrent.value = false;
 
-  // 1. 先检查本地外置/内嵌歌词
   const rank = (fmt: string): number => {
     const lower = fmt.toLowerCase();
     if (lower.includes("ttml")) return 5;
@@ -390,7 +480,12 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
   const candidates: Array<{ label: string; format: string; content: string; score: number }> = [];
   for (const ext of meta.externalLyrics ?? []) {
     if (ext.content?.trim()) {
-      candidates.push({ label: ext.format.toUpperCase(), format: ext.format, content: ext.content, score: rank(ext.format) + 1 });
+      candidates.push({
+        label: ext.format.toUpperCase(),
+        format: ext.format,
+        content: ext.content,
+        score: rank(ext.format) + 1,
+      });
     }
   }
   if (meta.embeddedLyric?.trim()) {
@@ -406,7 +501,6 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
     if (applyRawLyric(c.content, c.label, c.format || undefined)) return;
   }
 
-  // 2. 在线歌曲：直接向对应平台拉取 YRC / QRC / KRC 逐字歌词
   if (item && (item.source === "ncm" || item.source === "qm" || item.source === "kg")) {
     matchingLyric.value = true;
     const online = await fetchOnlineLyric(item).catch(() => null);
@@ -417,7 +511,6 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
     return;
   }
 
-  // 3. 本地歌曲无内嵌歌词时自动在线匹配一次
   if (meta.title && meta.title !== "未知曲目") {
     matchingLyric.value = true;
     const matched = await matchBestOnlineLyric(meta.title, meta.artist || "", meta.duration || 0).catch(() => null);
@@ -432,7 +525,11 @@ const manualMatchOnlineLyric = async (): Promise<void> => {
   if (!hasTrack.value) return;
   matchingLyric.value = true;
   activeDrawer.value = "none";
-  const matched = await matchBestOnlineLyric(title.value, artist.value, durationMs.value / 1000).catch(() => null);
+  const matched = await matchBestOnlineLyric(
+    title.value,
+    rawArtist.value || artist.value,
+    durationMs.value / 1000,
+  ).catch(() => null);
   matchingLyric.value = false;
   if (matched && applyRawLyric(matched.content, matched.label, matched.format, matched.trans, matched.roma)) {
     showToast(`已匹配 ${matched.label} 歌词`);
@@ -449,8 +546,9 @@ const applyTrackMeta = (meta: NativeTrackMeta): void => {
   }
   errorText.value = "";
   title.value = meta.title?.trim() || "未知曲目";
+  rawArtist.value = meta.artist?.trim() || "";
   album.value = meta.album?.trim() || "";
-  artist.value = [meta.artist?.trim(), album.value].filter(Boolean).join(" · ") || "未知歌手";
+  artist.value = [rawArtist.value, album.value].filter(Boolean).join(" — ") || "未知歌手";
   coverUrl.value = meta.coverUrl || meta.queueItem?.coverUrl || "";
   currentSource.value = meta.queueItem?.source || meta.source || "";
   durationMs.value = Math.max(0, Math.round((meta.duration || 0) * 1000));
@@ -458,10 +556,11 @@ const applyTrackMeta = (meta: NativeTrackMeta): void => {
 
   const parts: string[] = [];
   if (meta.codec) parts.push(meta.codec.toUpperCase());
-  if (meta.sampleRate) parts.push(`${(meta.sampleRate / 1000).toFixed(meta.sampleRate % 1000 === 0 ? 0 : 1)}kHz`);
+  if (meta.sampleRate) {
+    parts.push(`${(meta.sampleRate / 1000).toFixed(meta.sampleRate % 1000 === 0 ? 0 : 1)}kHz`);
+  }
   if (meta.bitsPerSample) parts.push(`${meta.bitsPerSample}bit`);
-  if (meta.outputSampleRate) parts.push(`${meta.outputSampleRate}Hz`);
-  formatBadge.value = parts.join(" · ");
+  formatBadge.value = parts.join(" ");
 
   void resolveTrackLyric(meta);
 };
@@ -552,9 +651,18 @@ const playTrackList = (items: MobileQueueItem[], startIndex: number, openPlayer 
   if (openPlayer) playerExpanded.value = true;
 };
 
+/** 随机播放指定曲目列表 */
+const playShuffledList = (items: MobileQueueItem[]): void => {
+  if (items.length === 0) return;
+  shuffleMode.value = "on";
+  getAndroidBridge()?.setShuffleMode("on");
+  const startIdx = Math.floor(Math.random() * items.length);
+  playTrackList(items, startIdx, true);
+};
+
 const enqueueTrack = (item: MobileQueueItem): void => {
   getAndroidBridge()?.appendQueueItem(JSON.stringify(item));
-  showToast(`已加入队列：${item.title}`);
+  showToast(`已添加到待播清单`);
 };
 
 const togglePlay = (): void => {
@@ -652,6 +760,7 @@ const openPlaylist = async (pl: OnlinePlaylist): Promise<void> => {
 const runSearch = async (): Promise<void> => {
   const kw = searchQuery.value.trim();
   if (!kw) return;
+  hasSearched.value = true;
   searching.value = true;
   try {
     searchResults.value = await searchOnline(kw, searchPlatform.value);
@@ -660,6 +769,17 @@ const runSearch = async (): Promise<void> => {
   } finally {
     searching.value = false;
   }
+};
+
+const clearSearch = (): void => {
+  searchQuery.value = "";
+  searchResults.value = [];
+  hasSearched.value = false;
+};
+
+const browseCategory = (keyword: string): void => {
+  searchQuery.value = keyword;
+  void runSearch();
 };
 
 watch(activeTab, (tab) => {
@@ -802,7 +922,7 @@ const onPlayerHeaderTouchStart = (e: TouchEvent): void => {
 };
 const onPlayerHeaderTouchEnd = (e: TouchEvent): void => {
   const endY = e.changedTouches[0]?.clientY ?? 0;
-  if (endY - sheetDragStartY > 70) {
+  if (endY - sheetDragStartY > 64) {
     playerExpanded.value = false;
   }
 };
@@ -816,13 +936,19 @@ const handleBackPressed = (): boolean => {
     playerExpanded.value = false;
     return true;
   }
-  if (activePlaylist.value) {
+  if (activeTab.value === "discover" && activePlaylist.value) {
     activePlaylist.value = null;
     return true;
   }
-  if (selectedGroupKey.value) {
-    selectedGroupKey.value = null;
-    return true;
+  if (activeTab.value === "library") {
+    if (selectedGroupKey.value) {
+      selectedGroupKey.value = null;
+      return true;
+    }
+    if (librarySubOpen.value) {
+      librarySubOpen.value = false;
+      return true;
+    }
   }
   return false;
 };
@@ -894,7 +1020,6 @@ onMounted(() => {
     }
   }
 
-  // 有权限且无缓存时自动触发一次 Rust 扫描
   if (hasAudioPermission.value && libraryTracks.value.length === 0) {
     scanning.value = true;
     getAndroidBridge()?.scanLocalMusic();
@@ -919,267 +1044,406 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="app-shell">
-    <!-- 主页面区域 -->
+  <div class="am-shell">
+    <!-- 主内容滚动视图 -->
     <div
-      class="main-viewport"
+      class="am-viewport"
       :style="{
-        paddingTop: `${Math.max(10, safeTop)}px`,
+        paddingTop: `${Math.max(8, safeTop)}px`,
         paddingBottom: `${hasTrack ? 132 + safeBottom : 68 + safeBottom}px`,
       }"
     >
-      <!-- Tab 1: 本地曲库 -->
-      <section v-if="activeTab === 'library'" class="tab-page">
-        <header class="page-header">
-          <div>
-            <h1 class="page-title">曲库</h1>
-            <p class="page-sub">
-              {{ libraryTracks.length > 0 ? `${libraryTracks.length} 首本地音乐 · Rust 引擎` : "本地音乐库" }}
-            </p>
-          </div>
-          <div class="header-pills">
-            <button class="circle-action" title="导入单文件" @click="handlePickAudio">
-              <MobileIcon name="plus" :size="18" />
-            </button>
-            <button
-              class="circle-action"
-              :class="{ spinning: scanning }"
-              title="重新扫描"
-              @click="triggerScan"
-            >
-              <MobileIcon name="refresh" :size="18" />
-            </button>
-          </div>
-        </header>
-
-        <!-- 未授权引导卡片 -->
-        <div v-if="!hasAudioPermission && libraryTracks.length === 0" class="permission-card">
-          <div class="perm-icon">
-            <MobileIcon name="library" :size="28" />
-          </div>
-          <div class="perm-title">扫描手机里的本地音乐</div>
-          <div class="perm-desc">授予音频读取权限后，将直接用 Rust scanner.rs 提取 FLAC / MP3 / M4A 标签与封面</div>
-          <div class="perm-actions">
-            <button class="pill-btn primary" @click="triggerScan">授权并扫描</button>
-            <button class="pill-btn" @click="handlePickAudio">仅选择单曲</button>
-          </div>
-        </div>
-
-        <template v-else>
-          <!-- 分组视图切换 -->
-          <div class="segment-row">
-            <button
-              v-for="tab in ([
-                { key: 'songs', label: '全部' },
-                { key: 'albums', label: '专辑' },
-                { key: 'artists', label: '歌手' },
-                { key: 'folders', label: '文件夹' },
-              ] as const)"
-              :key="tab.key"
-              class="segment-pill"
-              :class="{ active: libraryView === tab.key }"
-              @click="libraryView = tab.key; selectedGroupKey = null"
-            >
-              {{ tab.label }}
+      <!-- ==================== Tab 1: 资料库（Apple Music 经典结构） ==================== -->
+      <section v-if="activeTab === 'library'" class="am-page">
+        <!-- 二级页面：分组详情（专辑 / 歌手 / 文件夹） -->
+        <template v-if="librarySubOpen && selectedGroupKey">
+          <div class="am-nav-bar">
+            <button class="am-nav-back" @click="handleLibraryBack">
+              <MobileIcon name="back" :size="20" />
+              <span>{{ libraryViewTitle }}</span>
             </button>
           </div>
 
-          <div v-if="scanning" class="inline-status">正在调用 Rust 引擎扫描本地音频…</div>
-
-          <!-- 分组详情子视图 -->
-          <template v-if="selectedGroupKey">
-            <div class="subview-bar" @click="selectedGroupKey = null">
-              <MobileIcon name="back" :size="18" />
-              <span class="subview-title">{{ selectedGroupTitle }}</span>
-              <button
-                class="play-all-chip"
-                @click.stop="playTrackList(activeGroupTracks, 0)"
-              >
-                <MobileIcon name="play" :size="13" /> 播放全部
+          <div class="am-hero">
+            <div class="am-hero-art-wrap" :class="{ round: libraryView === 'artists' }">
+              <img v-if="selectedGroupCover" :src="selectedGroupCover" alt="" class="am-hero-art" />
+              <div v-else class="am-hero-art placeholder">
+                <MobileIcon
+                  :name="libraryView === 'folders' ? 'folder' : libraryView === 'artists' ? 'user' : 'disc'"
+                  :size="56"
+                />
+              </div>
+            </div>
+            <h2 class="am-hero-title">{{ selectedGroupTitle }}</h2>
+            <p class="am-hero-subtitle">{{ selectedGroupSubtitle }}</p>
+            <p class="am-hero-meta">{{ activeGroupTracks.length }} 首歌曲</p>
+            <div class="am-action-pair">
+              <button class="am-tint-btn" @click="playTrackList(activeGroupTracks, 0)">
+                <MobileIcon name="play" :size="16" />
+                <span>播放</span>
+              </button>
+              <button class="am-tint-btn" @click="playShuffledList(activeGroupTracks)">
+                <MobileIcon name="shuffle" :size="16" />
+                <span>随机</span>
               </button>
             </div>
-            <div class="track-list">
+          </div>
+
+          <div class="am-list">
+            <div
+              v-for="(item, idx) in activeGroupTracks"
+              :key="item.id"
+              class="am-track-row"
+              :class="{ current: currentQueueItem?.id === item.id }"
+              @click="playTrackList(activeGroupTracks, idx)"
+            >
+              <span class="am-track-num">{{ idx + 1 }}</span>
+              <div class="am-track-body">
+                <div class="am-track-title">{{ item.title }}</div>
+                <div class="am-track-sub">{{ item.artist }}</div>
+              </div>
+              <span class="am-track-dur">{{ formatDurationSec(item.duration) }}</span>
+              <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
+                <MobileIcon name="plus" :size="17" />
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- 二级页面：歌曲 / 专辑网格 / 歌手 / 文件夹 -->
+        <template v-else-if="librarySubOpen">
+          <div class="am-nav-bar">
+            <button class="am-nav-back" @click="handleLibraryBack">
+              <MobileIcon name="back" :size="20" />
+              <span>资料库</span>
+            </button>
+            <button v-if="libraryView === 'songs'" class="am-nav-text-action" @click="triggerScan">
+              重新扫描
+            </button>
+          </div>
+          <h1 class="am-large-title sub">{{ libraryViewTitle }}</h1>
+
+          <div v-if="scanning" class="am-status-note">正在扫描本地音乐…</div>
+
+          <!-- 全部歌曲 -->
+          <template v-if="libraryView === 'songs'">
+            <div v-if="libraryTracks.length > 0" class="am-action-pair inline">
+              <button class="am-tint-btn" @click="playTrackList(libraryTracks, 0)">
+                <MobileIcon name="play" :size="16" />
+                <span>播放</span>
+              </button>
+              <button class="am-tint-btn" @click="playShuffledList(libraryTracks)">
+                <MobileIcon name="shuffle" :size="16" />
+                <span>随机</span>
+              </button>
+            </div>
+            <div v-if="libraryTracks.length === 0 && !scanning" class="am-empty">
+              <p>还没有本地歌曲</p>
+              <button class="am-solid-btn" @click="triggerScan">扫描本地音乐</button>
+            </div>
+            <div v-else class="am-list">
               <div
-                v-for="(item, idx) in activeGroupTracks"
+                v-for="(item, idx) in libraryTracks"
                 :key="item.id"
-                class="track-row"
+                class="am-track-row"
                 :class="{ current: currentQueueItem?.id === item.id }"
-                @click="playTrackList(activeGroupTracks, idx)"
+                @click="playTrackList(libraryTracks, idx)"
               >
-                <div class="row-cover">
+                <div class="am-row-art">
                   <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
-                  <MobileIcon v-else name="music" :size="18" class="row-cover-icon" />
+                  <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
                 </div>
-                <div class="row-info">
-                  <div class="row-title">{{ item.title }}</div>
-                  <div class="row-sub">
-                    {{ item.artist }}
-                    <span v-if="item.codec" class="mini-tag">{{ item.codec.toUpperCase() }}</span>
-                  </div>
+                <div class="am-track-body">
+                  <div class="am-track-title">{{ item.title }}</div>
+                  <div class="am-track-sub">{{ item.artist }}</div>
                 </div>
-                <button class="row-more" @click.stop="enqueueTrack(item)">
-                  <MobileIcon name="plus" :size="16" />
+                <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
+                  <MobileIcon name="plus" :size="17" />
                 </button>
               </div>
             </div>
           </template>
 
-          <!-- 全部歌曲列表 -->
-          <div v-else-if="libraryView === 'songs'" class="track-list">
-            <div v-if="libraryTracks.length === 0 && !scanning" class="empty-block">
-              <p>未扫描到音频文件</p>
-              <button class="pill-btn primary" @click="triggerScan">重新扫描</button>
-            </div>
+          <!-- 专辑网格 -->
+          <div v-else-if="libraryView === 'albums'" class="am-album-grid">
             <div
-              v-for="(item, idx) in libraryTracks"
-              :key="item.id"
-              class="track-row"
-              :class="{ current: currentQueueItem?.id === item.id }"
-              @click="playTrackList(libraryTracks, idx)"
+              v-for="group in albumGroups"
+              :key="group.key"
+              class="am-album-card"
+              @click="openLibraryGroup(group)"
             >
-              <div class="row-cover">
-                <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
-                <MobileIcon v-else name="music" :size="18" class="row-cover-icon" />
-              </div>
-              <div class="row-info">
-                <div class="row-title">{{ item.title }}</div>
-                <div class="row-sub">
-                  {{ item.artist }} · {{ item.album }}
-                  <span v-if="item.codec" class="mini-tag">{{ item.codec.toUpperCase() }}</span>
+              <div class="am-album-art-wrap">
+                <img v-if="group.coverUrl" :src="group.coverUrl" loading="lazy" alt="" class="am-album-art" />
+                <div v-else class="am-album-art placeholder">
+                  <MobileIcon name="disc" :size="36" />
                 </div>
               </div>
-              <span class="row-time">{{ formatDurationSec(item.duration) }}</span>
-              <button class="row-more" @click.stop="enqueueTrack(item)">
-                <MobileIcon name="plus" :size="16" />
-              </button>
+              <div class="am-album-title">{{ group.title }}</div>
+              <div class="am-album-artist">{{ group.subtitle }}</div>
             </div>
           </div>
 
-          <!-- 专辑 / 歌手 / 文件夹分组列表 -->
-          <div v-else class="track-list">
+          <!-- 歌手 / 文件夹 -->
+          <div v-else class="am-list">
             <div
               v-for="group in libraryGroups"
               :key="group.key"
-              class="track-row"
-              @click="selectedGroupKey = group.key; selectedGroupTitle = group.title"
+              class="am-track-row"
+              @click="openLibraryGroup(group)"
             >
-              <div class="row-cover" :class="{ round: libraryView === 'artists' }">
+              <div class="am-row-art" :class="{ round: libraryView === 'artists' }">
                 <img v-if="group.coverUrl" :src="group.coverUrl" loading="lazy" alt="" />
                 <MobileIcon
                   v-else
-                  :name="libraryView === 'folders' ? 'folder' : libraryView === 'artists' ? 'user' : 'disc'"
-                  :size="18"
-                  class="row-cover-icon"
+                  :name="libraryView === 'folders' ? 'folder' : 'user'"
+                  :size="20"
+                  class="am-art-placeholder-icon"
                 />
               </div>
-              <div class="row-info">
-                <div class="row-title">{{ group.title }}</div>
-                <div class="row-sub">{{ group.tracks.length }} 首 · {{ group.subtitle }}</div>
+              <div class="am-track-body">
+                <div class="am-track-title">{{ group.title }}</div>
+                <div class="am-track-sub">{{ group.tracks.length }} 首歌曲</div>
+              </div>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </div>
+          </div>
+        </template>
+
+        <!-- 一级首页：Apple Music 经典资料库 -->
+        <template v-else>
+          <header class="am-top-bar">
+            <div class="am-top-spacer" />
+            <div class="am-top-actions">
+              <button class="am-text-red-btn" @click="handlePickAudio">导入</button>
+              <button class="am-icon-red-btn" :class="{ spinning: scanning }" title="扫描" @click="triggerScan">
+                <MobileIcon name="refresh" :size="20" />
+              </button>
+            </div>
+          </header>
+          <h1 class="am-large-title">资料库</h1>
+
+          <!-- 分类导航列表 -->
+          <div class="am-category-list">
+            <button class="am-category-row" @click="openLibraryCategory('songs')">
+              <span class="am-cat-icon"><MobileIcon name="music" :size="21" /></span>
+              <span class="am-cat-body">
+                <span class="am-cat-label">歌曲</span>
+                <span class="am-cat-count">{{ libraryTracks.length || "" }}</span>
+                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+              </span>
+            </button>
+            <button class="am-category-row" @click="openLibraryCategory('albums')">
+              <span class="am-cat-icon"><MobileIcon name="disc" :size="21" /></span>
+              <span class="am-cat-body">
+                <span class="am-cat-label">专辑</span>
+                <span class="am-cat-count">{{ albumGroups.length || "" }}</span>
+                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+              </span>
+            </button>
+            <button class="am-category-row" @click="openLibraryCategory('artists')">
+              <span class="am-cat-icon"><MobileIcon name="user" :size="21" /></span>
+              <span class="am-cat-body">
+                <span class="am-cat-label">歌手</span>
+                <span class="am-cat-count">{{ artistGroups.length || "" }}</span>
+                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+              </span>
+            </button>
+            <button class="am-category-row last" @click="openLibraryCategory('folders')">
+              <span class="am-cat-icon"><MobileIcon name="folder" :size="21" /></span>
+              <span class="am-cat-body">
+                <span class="am-cat-label">文件夹</span>
+                <span class="am-cat-count">{{ folderGroups.length || "" }}</span>
+                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+              </span>
+            </button>
+          </div>
+
+          <div v-if="scanning" class="am-status-note">正在扫描本地音频…</div>
+
+          <!-- 未授权空态 -->
+          <div v-if="!hasAudioPermission && libraryTracks.length === 0" class="am-onboard">
+            <div class="am-onboard-icon">
+              <MobileIcon name="library" :size="36" />
+            </div>
+            <h2 class="am-onboard-title">你的本地音乐资料库</h2>
+            <p class="am-onboard-desc">允许访问音频文件后，将自动扫描 FLAC、MP3、M4A 标签与高清封面</p>
+            <button class="am-solid-btn" @click="triggerScan">允许访问本地音乐</button>
+            <button class="am-link-btn" @click="handlePickAudio">选择单个音频文件</button>
+          </div>
+
+          <!-- 最近添加（2 列干净方形专辑封面网格） -->
+          <template v-else-if="recentAlbums.length > 0">
+            <div class="am-section-head">
+              <h2 class="am-section-title">最近添加</h2>
+            </div>
+            <div class="am-album-grid">
+              <div
+                v-for="alb in recentAlbums"
+                :key="alb.key"
+                class="am-album-card"
+                @click="openRecentAlbum(alb)"
+              >
+                <div class="am-album-art-wrap">
+                  <img v-if="alb.coverUrl" :src="alb.coverUrl" loading="lazy" alt="" class="am-album-art" />
+                  <div v-else class="am-album-art placeholder">
+                    <MobileIcon name="disc" :size="36" />
+                  </div>
+                </div>
+                <div class="am-album-title">{{ alb.title }}</div>
+                <div class="am-album-artist">{{ alb.subtitle }}</div>
               </div>
             </div>
+          </template>
+
+          <div v-else-if="!scanning" class="am-empty">
+            <p>未扫描到音频文件</p>
+            <button class="am-solid-btn" @click="triggerScan">重新扫描</button>
           </div>
         </template>
       </section>
 
-      <!-- Tab 2: 发现（NCM 推荐歌单） -->
-      <section v-else-if="activeTab === 'discover'" class="tab-page">
+      <!-- ==================== Tab 2: 发现（Apple Music 现在就听 / 精选推荐） ==================== -->
+      <section v-else-if="activeTab === 'discover'" class="am-page">
+        <!-- 歌单详情（Apple Music 居中大封面 + 环境底光） -->
         <template v-if="activePlaylist">
-          <div class="playlist-detail-header">
-            <button class="circle-action" @click="activePlaylist = null">
-              <MobileIcon name="back" :size="18" />
-            </button>
-            <span class="subview-title">歌单详情</span>
+          <div class="am-playlist-backdrop">
+            <img v-if="activePlaylist.coverUrl" :src="activePlaylist.coverUrl" alt="" />
+            <div class="am-playlist-backdrop-fade" />
           </div>
-          <div class="playlist-hero">
-            <img :src="activePlaylist.coverUrl" alt="" class="playlist-hero-cover" />
-            <div class="playlist-hero-meta">
-              <div class="playlist-hero-title">{{ activePlaylist.name }}</div>
-              <div class="playlist-hero-sub">
-                NCM · {{ formatPlayCount(activePlaylist.playCount) }} 播放
-              </div>
-              <button
-                v-if="activePlaylistTracks.length > 0"
-                class="pill-btn primary"
-                @click="playTrackList(activePlaylistTracks, 0)"
-              >
-                播放全部（{{ activePlaylistTracks.length }}）
+
+          <div class="am-nav-bar relative">
+            <button class="am-nav-back" @click="activePlaylist = null">
+              <MobileIcon name="back" :size="20" />
+              <span>发现</span>
+            </button>
+          </div>
+
+          <div class="am-hero relative">
+            <div class="am-hero-art-wrap">
+              <img :src="activePlaylist.coverUrl" alt="" class="am-hero-art" />
+            </div>
+            <h2 class="am-hero-title">{{ activePlaylist.name }}</h2>
+            <p class="am-hero-subtitle">NCM 精选歌单</p>
+            <p class="am-hero-meta">
+              {{ formatPlayCount(activePlaylist.playCount) }}次播放
+              <template v-if="activePlaylistTracks.length > 0"> · {{ activePlaylistTracks.length }} 首歌曲</template>
+            </p>
+            <div v-if="activePlaylistTracks.length > 0" class="am-action-pair">
+              <button class="am-tint-btn" @click="playTrackList(activePlaylistTracks, 0)">
+                <MobileIcon name="play" :size="16" />
+                <span>播放</span>
+              </button>
+              <button class="am-tint-btn" @click="playShuffledList(activePlaylistTracks)">
+                <MobileIcon name="shuffle" :size="16" />
+                <span>随机</span>
               </button>
             </div>
           </div>
-          <div v-if="loadingPlaylistTracks" class="inline-status">正在加载歌单曲目…</div>
-          <div v-else class="track-list">
+
+          <div v-if="loadingPlaylistTracks" class="am-status-note relative">正在加载歌单…</div>
+          <div v-else class="am-list relative">
             <div
               v-for="(item, idx) in activePlaylistTracks"
               :key="item.id"
-              class="track-row"
+              class="am-track-row"
               :class="{ current: currentQueueItem?.id === item.id }"
               @click="playTrackList(activePlaylistTracks, idx)"
             >
-              <div class="row-cover">
+              <div class="am-row-art">
                 <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
-                <MobileIcon v-else name="music" :size="18" class="row-cover-icon" />
+                <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
               </div>
-              <div class="row-info">
-                <div class="row-title">{{ item.title }}</div>
-                <div class="row-sub">{{ item.artist }} · {{ item.album }}</div>
+              <div class="am-track-body">
+                <div class="am-track-title">{{ item.title }}</div>
+                <div class="am-track-sub">{{ item.artist }}</div>
               </div>
-              <button class="row-more" @click.stop="enqueueTrack(item)">
-                <MobileIcon name="plus" :size="16" />
+              <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
+                <MobileIcon name="plus" :size="17" />
               </button>
             </div>
           </div>
         </template>
 
+        <!-- 发现首页 -->
         <template v-else>
-          <header class="page-header">
-            <div>
-              <h1 class="page-title">发现</h1>
-              <p class="page-sub">NCM 精选推荐歌单</p>
-            </div>
-            <button class="circle-action" @click="playlists = []; loadPlaylists()">
-              <MobileIcon name="refresh" :size="18" />
+          <header class="am-top-bar">
+            <div class="am-top-spacer" />
+            <button
+              class="am-icon-red-btn"
+              :class="{ spinning: loadingPlaylists }"
+              title="刷新"
+              @click="playlists = []; loadPlaylists()"
+            >
+              <MobileIcon name="refresh" :size="20" />
             </button>
           </header>
-          <div v-if="loadingPlaylists" class="inline-status">正在加载推荐歌单…</div>
-          <div class="playlist-grid">
-            <div
-              v-for="pl in playlists"
-              :key="pl.id"
-              class="playlist-card"
-              @click="openPlaylist(pl)"
-            >
-              <div class="playlist-cover-wrap">
-                <img :src="pl.coverUrl" loading="lazy" alt="" class="playlist-cover" />
-                <span class="play-count-badge">{{ formatPlayCount(pl.playCount) }}</span>
-              </div>
-              <div class="playlist-name">{{ pl.name }}</div>
+          <h1 class="am-large-title">发现</h1>
+
+          <div v-if="loadingPlaylists" class="am-status-note">正在加载精选推荐…</div>
+
+          <template v-else-if="playlists.length > 0">
+            <!-- 横向编辑精选卡片（Apple Music Top Picks） -->
+            <div class="am-section-head">
+              <h2 class="am-section-title">为你推荐</h2>
             </div>
-          </div>
+            <div class="am-carousel">
+              <div
+                v-for="pl in heroPlaylists"
+                :key="pl.id"
+                class="am-editorial-card"
+                @click="openPlaylist(pl)"
+              >
+                <div class="am-editorial-kicker">NCM 精选歌单</div>
+                <div class="am-editorial-heading">{{ pl.name }}</div>
+                <div class="am-editorial-art-wrap">
+                  <img :src="pl.coverUrl" loading="lazy" alt="" class="am-editorial-art" />
+                </div>
+              </div>
+            </div>
+
+            <!-- 2 列纯封面推荐网格 -->
+            <div class="am-section-head">
+              <h2 class="am-section-title">热门歌单</h2>
+            </div>
+            <div class="am-album-grid">
+              <div
+                v-for="pl in gridPlaylists"
+                :key="pl.id"
+                class="am-album-card"
+                @click="openPlaylist(pl)"
+              >
+                <div class="am-album-art-wrap">
+                  <img :src="pl.coverUrl" loading="lazy" alt="" class="am-album-art" />
+                </div>
+                <div class="am-album-title two-line">{{ pl.name }}</div>
+                <div class="am-album-artist">{{ formatPlayCount(pl.playCount) }}次播放</div>
+              </div>
+            </div>
+          </template>
         </template>
       </section>
 
-      <!-- Tab 3: 在线搜索（NCM / QM / KG） -->
-      <section v-else-if="activeTab === 'search'" class="tab-page">
-        <header class="page-header">
-          <div>
-            <h1 class="page-title">搜索</h1>
-            <p class="page-sub">聚合 NCM · QM · KG 曲库与逐字歌词</p>
-          </div>
-        </header>
+      <!-- ==================== Tab 3: 搜索（Apple Music 搜索 + 浏览类别） ==================== -->
+      <section v-else-if="activeTab === 'search'" class="am-page">
+        <div class="am-top-spacer-lg" />
+        <h1 class="am-large-title">搜索</h1>
 
-        <div class="search-bar">
-          <MobileIcon name="search" :size="18" class="search-icon" />
+        <div class="am-search-box">
+          <MobileIcon name="search" :size="17" class="am-search-icon" />
           <input
             v-model="searchQuery"
             type="search"
-            class="search-input"
-            placeholder="搜索歌曲、歌手或专辑"
+            class="am-search-input"
+            placeholder="艺人、歌曲、专辑"
+            enterkeyhint="search"
             @keyup.enter="runSearch"
           />
-          <button class="search-go" @click="runSearch">搜索</button>
+          <button v-if="searchQuery" class="am-search-clear" title="清除" @click="clearSearch">
+            <MobileIcon name="close" :size="12" />
+          </button>
         </div>
 
-        <div class="segment-row">
+        <div class="am-segmented">
           <button
             v-for="p in ([
               { key: 'all', label: '全部' },
@@ -1188,7 +1452,7 @@ onUnmounted(() => {
               { key: 'kg', label: 'KG' },
             ] as const)"
             :key="p.key"
-            class="segment-pill"
+            class="am-seg-item"
             :class="{ active: searchPlatform === p.key }"
             @click="searchPlatform = p.key; if (searchQuery.trim()) runSearch()"
           >
@@ -1196,181 +1460,209 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <div v-if="searching" class="inline-status">正在检索曲库…</div>
-        <div v-else-if="searchResults.length === 0" class="empty-block">
-          <p>输入关键词搜索 NCM / QM / KG 歌曲</p>
+        <div v-if="searching" class="am-status-note">正在搜索…</div>
+
+        <!-- 空态：Apple Music 风格浏览类别瓷砖 -->
+        <template v-else-if="!hasSearched">
+          <div class="am-section-head compact">
+            <h2 class="am-section-title">浏览类别</h2>
+          </div>
+          <div class="am-browse-grid">
+            <button
+              v-for="cat in BROWSE_CATEGORIES"
+              :key="cat.label"
+              class="am-browse-tile"
+              :style="{ background: cat.gradient }"
+              @click="browseCategory(cat.keyword)"
+            >
+              <span class="am-browse-label">{{ cat.label }}</span>
+            </button>
+          </div>
+        </template>
+
+        <div v-else-if="searchResults.length === 0" class="am-empty">
+          <p>未找到与“{{ searchQuery }}”相关的结果</p>
         </div>
-        <div v-else class="track-list">
+
+        <div v-else class="am-list">
           <div
             v-for="(item, idx) in searchResults"
             :key="item.id"
-            class="track-row"
+            class="am-track-row"
             :class="{ current: currentQueueItem?.id === item.id }"
             @click="playTrackList(searchResults, idx)"
           >
-            <div class="row-cover">
+            <div class="am-row-art">
               <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
-              <MobileIcon v-else name="music" :size="18" class="row-cover-icon" />
+              <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
             </div>
-            <div class="row-info">
-              <div class="row-title">{{ item.title }}</div>
-              <div class="row-sub">
-                <span class="mini-tag" :class="item.source">{{ platformLabel(item.source) }}</span>
-                {{ item.artist }}
-              </div>
+            <div class="am-track-body">
+              <div class="am-track-title">{{ item.title }}</div>
+              <div class="am-track-sub">歌曲 · {{ item.artist }} · {{ platformLabel(item.source) }}</div>
             </div>
-            <span class="row-time">{{ formatDurationSec(item.duration) }}</span>
-            <button class="row-more" @click.stop="enqueueTrack(item)">
-              <MobileIcon name="plus" :size="16" />
+            <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
+              <MobileIcon name="plus" :size="17" />
             </button>
           </div>
         </div>
       </section>
 
-      <!-- Tab 4: 设置（功耗 + Rust DSP + 音源工具） -->
-      <section v-else class="tab-page">
-        <header class="page-header">
-          <div>
-            <h1 class="page-title">设置</h1>
-            <p class="page-sub">功耗模式 · Rust DSP · 工具</p>
-          </div>
-        </header>
+      <!-- ==================== Tab 4: 设置（iOS Grouped Inset Table） ==================== -->
+      <section v-else class="am-page">
+        <div class="am-top-spacer-lg" />
+        <h1 class="am-large-title">设置</h1>
 
-        <div class="settings-card">
-          <div class="card-heading">渲染功耗模式</div>
-          <div class="segment-row compact">
-            <button
-              class="segment-pill"
-              :class="{ active: powerMode === 'eco' }"
-              @click="applyPowerMode('eco')"
-            >
-              省电（静态）
-            </button>
-            <button
-              class="segment-pill"
-              :class="{ active: powerMode === 'balanced' }"
-              @click="applyPowerMode('balanced')"
-            >
-              均衡（12fps）
-            </button>
-            <button
-              class="segment-pill"
-              :class="{ active: powerMode === 'vivid' }"
-              @click="applyPowerMode('vivid')"
-            >
-              流畅（30fps）
-            </button>
+        <div class="am-group-label">渲染与功耗</div>
+        <div class="am-inset-group">
+          <div class="am-group-pad">
+            <div class="am-segmented inside">
+              <button
+                class="am-seg-item"
+                :class="{ active: powerMode === 'eco' }"
+                @click="applyPowerMode('eco')"
+              >
+                省电
+              </button>
+              <button
+                class="am-seg-item"
+                :class="{ active: powerMode === 'balanced' }"
+                @click="applyPowerMode('balanced')"
+              >
+                均衡
+              </button>
+              <button
+                class="am-seg-item"
+                :class="{ active: powerMode === 'vivid' }"
+                @click="applyPowerMode('vivid')"
+              >
+                流畅
+              </button>
+            </div>
           </div>
-          <div class="setting-row" @click="toggleSpectrum">
-            <span>底部 FFT 频谱可视化</span>
-            <span class="chip" :class="{ on: showSpectrum }">{{ showSpectrum ? "开" : "关" }}</span>
+          <div class="am-table-row" @click="toggleSpectrum">
+            <span class="am-table-label">底部频谱可视化</span>
+            <span class="ios-switch" :class="{ on: showSpectrum }" />
           </div>
-          <div class="setting-row" @click="settings.lyric.useAMSpring = !settings.lyric.useAMSpring">
-            <span>AMLL 物理弹簧动效</span>
-            <span class="chip" :class="{ on: settings.lyric.useAMSpring }">
-              {{ settings.lyric.useAMSpring ? "开" : "关" }}
-            </span>
+          <div class="am-table-row" @click="settings.lyric.useAMSpring = !settings.lyric.useAMSpring">
+            <span class="am-table-label">AMLL 弹簧动画</span>
+            <span class="ios-switch" :class="{ on: settings.lyric.useAMSpring }" />
           </div>
-          <div class="setting-row" @click="enableLyricBlur = !enableLyricBlur">
-            <span>歌词逐行景深模糊</span>
-            <span class="chip" :class="{ on: enableLyricBlur }">{{ enableLyricBlur ? "开" : "关" }}</span>
+          <div class="am-table-row last" @click="enableLyricBlur = !enableLyricBlur">
+            <span class="am-table-label">歌词景深模糊</span>
+            <span class="ios-switch" :class="{ on: enableLyricBlur }" />
+          </div>
+        </div>
+        <p class="am-group-footer">省电模式停用动态背景与 FFT 频谱，显著降低发热与耗电</p>
+
+        <div class="am-group-label">Rust 音频引擎</div>
+        <div class="am-inset-group">
+          <div class="am-table-row" @click="toggleNormalization">
+            <span class="am-table-label">音量均衡</span>
+            <span class="ios-switch" :class="{ on: normalizationEnabled }" />
+          </div>
+          <div class="am-table-row" @click="toggleEq">
+            <span class="am-table-label">均衡器</span>
+            <span class="ios-switch" :class="{ on: eqEnabled }" />
+          </div>
+          <div class="am-group-pad">
+            <div class="am-preset-strip">
+              <button
+                v-for="preset in EQ_PRESETS"
+                :key="preset.name"
+                class="am-preset-pill"
+                @click="applyEqPreset(preset.gains)"
+              >
+                {{ preset.name }}
+              </button>
+            </div>
+          </div>
+          <div class="am-slider-row">
+            <div class="am-slider-head">
+              <span>播放倍速</span>
+              <span class="am-slider-val">{{ speed.toFixed(2) }}×</span>
+            </div>
+            <input type="range" class="ios-range" min="0.5" max="2" step="0.05" :value="speed" @input="updateSpeed" />
+          </div>
+          <div class="am-slider-row last">
+            <div class="am-slider-head">
+              <span>音高变调</span>
+              <span class="am-slider-val">{{ pitch > 0 ? `+${pitch}` : pitch }} 半音</span>
+            </div>
+            <input type="range" class="ios-range" min="-12" max="12" step="1" :value="pitch" @input="updatePitch" />
           </div>
         </div>
 
-        <div class="settings-card">
-          <div class="card-heading">Rust 音频引擎 DSP</div>
-          <div class="setting-row" @click="toggleNormalization">
-            <span>响度均衡（Normalization）</span>
-            <span class="chip" :class="{ on: normalizationEnabled }">
-              {{ normalizationEnabled ? "开" : "关" }}
-            </span>
-          </div>
-          <div class="setting-row" @click="toggleEq">
-            <span>10 段均衡器（EQ）</span>
-            <span class="chip" :class="{ on: eqEnabled }">{{ eqEnabled ? "开" : "关" }}</span>
-          </div>
-          <div class="preset-row">
-            <button
-              v-for="preset in EQ_PRESETS"
-              :key="preset.name"
-              class="preset-btn"
-              @click="applyEqPreset(preset.gains)"
-            >
-              {{ preset.name }}
-            </button>
-          </div>
-          <div class="param-block">
-            <div class="param-label">倍速（Signalsmith Stretch）：{{ speed.toFixed(2) }}x</div>
-            <input type="range" class="apple-slider" min="0.5" max="2" step="0.05" :value="speed" @input="updateSpeed" />
-          </div>
-          <div class="param-block">
-            <div class="param-label">变调：{{ pitch > 0 ? `+${pitch}` : pitch }} 半音</div>
-            <input type="range" class="apple-slider" min="-12" max="12" step="1" :value="pitch" @input="updatePitch" />
-          </div>
-        </div>
-
-        <div class="settings-card">
-          <div class="card-heading">音源与歌词工具</div>
-          <div class="tool-grid">
-            <button class="pill-btn" @click="triggerScan">重新扫描曲库</button>
-            <button class="pill-btn" @click="handlePickAudio">打开单曲文件</button>
-            <button class="pill-btn" @click="activeDrawer = 'url'">播放直链</button>
-            <button class="pill-btn" @click="activeDrawer = 'lyric'">歌词管理</button>
-          </div>
+        <div class="am-group-label">资料库与工具</div>
+        <div class="am-inset-group">
+          <button class="am-table-row btn" @click="triggerScan">
+            <span class="am-table-label red">重新扫描本地音乐</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <button class="am-table-row btn" @click="handlePickAudio">
+            <span class="am-table-label">导入单个音频文件</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <button class="am-table-row btn" @click="activeDrawer = 'url'">
+            <span class="am-table-label">播放网络直链</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <button class="am-table-row btn last" @click="activeDrawer = 'lyric'">
+            <span class="am-table-label">歌词管理与导入</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
         </div>
       </section>
     </div>
 
-    <!-- 底部悬浮 Mini Player（Apple Music 风格） -->
+    <!-- ==================== Apple Music 悬浮磨砂 Mini Player ==================== -->
     <div
       v-if="hasTrack && !playerExpanded"
-      class="mini-player"
-      :style="{ bottom: `${62 + safeBottom}px` }"
+      class="am-mini-player"
+      :style="{ bottom: `${58 + Math.max(0, safeBottom)}px` }"
       @click="playerExpanded = true"
     >
-      <div class="mini-progress-track">
-        <div class="mini-progress-fill" :style="{ width: `${progressPercent}%` }" />
-      </div>
-      <div class="mini-cover">
+      <div class="am-mini-cover">
         <img v-if="coverUrl" :src="coverUrl" alt="" />
-        <MobileIcon v-else name="music" :size="18" class="row-cover-icon" />
+        <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
       </div>
-      <div class="mini-meta">
-        <div class="mini-title">{{ loadingTrack ? "正在加载…" : title }}</div>
-        <div class="mini-artist">{{ artist }}</div>
+      <div class="am-mini-text">
+        <div class="am-mini-title">{{ loadingTrack ? "正在加载…" : title }}</div>
       </div>
-      <button class="mini-btn" @click.stop="togglePlay">
+      <button class="am-mini-btn" title="播放/暂停" @click.stop="togglePlay">
         <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="20" />
       </button>
-      <button class="mini-btn" @click.stop="skipNext">
-        <MobileIcon name="next" :size="20" />
+      <button class="am-mini-btn" title="下一曲" @click.stop="skipNext">
+        <MobileIcon name="next" :size="22" />
       </button>
+      <div class="am-mini-progress">
+        <div class="am-mini-progress-fill" :style="{ width: `${progressPercent}%` }" />
+      </div>
     </div>
 
-    <!-- 底部导航栏 -->
-    <nav class="bottom-nav" :style="{ paddingBottom: `${safeBottom}px` }">
+    <!-- ==================== Apple Music 底部磨砂 Tab 栏 ==================== -->
+    <nav class="am-tab-bar" :style="{ paddingBottom: `${safeBottom}px` }">
       <button
         v-for="tab in ([
-          { key: 'library', label: '曲库', icon: 'library' },
           { key: 'discover', label: '发现', icon: 'discover' },
+          { key: 'library', label: '资料库', icon: 'library' },
           { key: 'search', label: '搜索', icon: 'search' },
           { key: 'settings', label: '设置', icon: 'settings' },
         ] as const)"
         :key="tab.key"
-        class="nav-item"
+        class="am-tab-item"
         :class="{ active: activeTab === tab.key }"
         @click="activeTab = tab.key"
       >
-        <MobileIcon :name="tab.icon" :size="21" />
-        <span class="nav-label">{{ tab.label }}</span>
+        <MobileIcon :name="tab.icon" :size="22" />
+        <span class="am-tab-label">{{ tab.label }}</span>
       </button>
     </nav>
 
-    <!-- 全屏沉浸式播放页（参考 Apple Music / Salt Player / OuterTune 重新设计上下栏） -->
+    <!-- ==================== Apple Music 全屏正在播放 ==================== -->
     <Transition name="sheet-up">
-      <div v-if="playerExpanded" class="now-playing">
-        <!-- 背景层 -->
-        <div class="np-bg">
+      <div v-if="playerExpanded" class="am-np">
+        <!-- 动态流体/静态模糊背景 -->
+        <div class="am-np-bg">
           <BackgroundRender
             v-if="useWebglBg"
             :album="coverUrl || undefined"
@@ -1381,53 +1673,74 @@ onUnmounted(() => {
             :render-scale="bgScale"
             :enable-beat="false"
           />
-          <img v-else-if="coverUrl" :src="coverUrl" alt="" class="static-cover-bg" decoding="async" />
-          <div class="np-scrim" />
+          <img v-else-if="coverUrl" :src="coverUrl" alt="" class="am-np-static-bg" decoding="async" />
+          <div class="am-np-scrim" />
         </div>
 
         <div
-          class="np-content"
+          class="am-np-inner"
           :style="{
             paddingTop: `${Math.max(10, safeTop)}px`,
-            paddingBottom: `${Math.max(16, safeBottom + 6)}px`,
+            paddingBottom: `${Math.max(18, safeBottom + 8)}px`,
           }"
         >
-          <!-- 顶部拖拽条 + 干净的 Apple Music 风格紧凑曲目头 -->
+          <!-- 顶部拖拽条 -->
           <div
-            class="np-top-area"
+            class="am-np-top-gesture"
             @touchstart.passive="onPlayerHeaderTouchStart"
             @touchend.passive="onPlayerHeaderTouchEnd"
           >
-            <div class="np-grabber" @click="playerExpanded = false" />
-            <header class="np-header">
-              <button class="np-icon-btn" title="收起" @click="playerExpanded = false">
-                <MobileIcon name="chevron-down" :size="24" />
-              </button>
+            <button class="am-np-grabber-hit" title="收起" @click="playerExpanded = false">
+              <span class="am-np-grabber" />
+            </button>
 
-              <div
-                class="np-track-pill"
-                @click="playerCenterMode = playerCenterMode === 'lyric' ? 'cover' : 'lyric'"
-              >
-                <div class="np-mini-cover">
+            <!-- 歌词模式下的 Apple Music 紧凑曲目头 -->
+            <header v-if="playerCenterMode === 'lyric'" class="am-np-compact-head">
+              <div class="am-np-compact-meta" @click="playerCenterMode = 'cover'">
+                <div class="am-np-thumb">
                   <img v-if="coverUrl" :src="coverUrl" alt="" />
-                  <MobileIcon v-else name="music" :size="16" class="row-cover-icon" />
+                  <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
                 </div>
-                <div class="np-track-text">
-                  <div class="np-title">{{ loadingTrack ? "正在加载…" : title }}</div>
-                  <div class="np-artist">{{ artist }}</div>
+                <div class="am-np-compact-text">
+                  <div class="am-np-compact-title">{{ loadingTrack ? "正在加载…" : title }}</div>
+                  <div class="am-np-compact-artist">{{ artist }}</div>
                 </div>
               </div>
-
-              <button class="np-icon-btn" title="更多" @click="activeDrawer = 'more'">
-                <MobileIcon name="more" :size="22" />
+              <button class="am-np-circle-btn" title="更多" @click="activeDrawer = 'more'">
+                <MobileIcon name="more" :size="18" />
+              </button>
+              <button class="am-np-circle-btn" title="收起" @click="playerExpanded = false">
+                <MobileIcon name="chevron-down" :size="18" />
               </button>
             </header>
           </div>
 
-          <!-- 中央舞台：AMLL 逐字歌词 ↔ 大封面模式 -->
+          <!-- 舞台 A：Apple Music 经典大封面模式 -->
+          <main v-if="playerCenterMode === 'cover'" class="am-np-cover-stage">
+            <div class="am-np-art-slot" @click="playerCenterMode = 'lyric'">
+              <div class="am-np-art-frame" :class="{ playing: isPlaying }">
+                <img v-if="coverUrl" :src="coverUrl" alt="" class="am-np-art-img" />
+                <div v-else class="am-np-art-img placeholder">
+                  <MobileIcon name="music" :size="76" />
+                </div>
+              </div>
+            </div>
+
+            <div class="am-np-info-bar">
+              <div class="am-np-info-text" @click="playerCenterMode = 'lyric'">
+                <div class="am-np-title">{{ loadingTrack ? "正在加载…" : title }}</div>
+                <div class="am-np-artist">{{ artist }}</div>
+              </div>
+              <button class="am-np-circle-btn" title="更多" @click="activeDrawer = 'more'">
+                <MobileIcon name="more" :size="18" />
+              </button>
+            </div>
+          </main>
+
+          <!-- 舞台 B：AMLL 逐字歌词模式 -->
           <main
-            v-if="playerCenterMode === 'lyric'"
-            class="np-lyric-stage"
+            v-else
+            class="am-np-lyric-stage"
             @touchstart.passive="onLyricTouchStart"
             @touchmove.passive="onLyricTouchMove"
             @touchend.passive="onLyricTouchEnd"
@@ -1439,7 +1752,7 @@ onUnmounted(() => {
               ref="amllRef"
               :lyric-lines="lyricLines"
               :playing="isPlaying"
-              :align-position="0.35"
+              :align-position="0.34"
               :enable-blur="enableLyricBlur"
               :show-translation="showTranslation"
               :show-romanization="showRomanization"
@@ -1447,20 +1760,20 @@ onUnmounted(() => {
               :initial-time="positionMs"
               @seek="handleLyricSeek"
             />
-            <div v-else class="np-empty-lyric">
-              <div class="np-empty-title">
+            <div v-else class="am-np-empty-lyric">
+              <div class="am-np-empty-title">
                 {{ matchingLyric ? "正在匹配逐字歌词…" : "暂无歌词" }}
               </div>
-              <div class="np-empty-actions">
-                <button class="np-ghost-chip" @click="manualMatchOnlineLyric">在线匹配逐字歌词</button>
-                <button class="np-ghost-chip" @click="activeDrawer = 'lyric'">导入 / 粘贴</button>
+              <div class="am-np-empty-actions">
+                <button class="am-np-ghost-btn" @click="manualMatchOnlineLyric">在线匹配歌词</button>
+                <button class="am-np-ghost-btn" @click="activeDrawer = 'lyric'">导入或粘贴</button>
               </div>
             </div>
 
             <Transition name="fade">
               <button
                 v-if="showReturnToCurrent && lyricLines.length > 0"
-                class="return-current-btn"
+                class="am-return-btn"
                 @click="returnToCurrentLyric"
               >
                 回到当前歌词
@@ -1468,37 +1781,19 @@ onUnmounted(() => {
             </Transition>
           </main>
 
-          <main
-            v-else
-            class="np-cover-stage"
-            @click="playerCenterMode = 'lyric'"
-          >
-            <div class="np-big-cover-wrap" :class="{ playing: isPlaying }">
-              <img v-if="coverUrl" :src="coverUrl" alt="" class="np-big-cover" />
-              <div v-else class="np-big-cover placeholder">
-                <MobileIcon name="music" :size="68" />
-              </div>
-            </div>
-            <div v-if="formatBadge || lyricSourceLabel" class="np-meta-chips">
-              <span v-if="currentSource" class="np-quality-chip">{{ platformLabel(currentSource) }}</span>
-              <span v-if="formatBadge" class="np-quality-chip">{{ formatBadge }}</span>
-              <span v-if="lyricSourceLabel" class="np-quality-chip accent">{{ lyricSourceLabel }}</span>
-            </div>
-          </main>
+          <!-- 底部统一控制区（极简 Apple Music 比例） -->
+          <footer class="am-np-dock">
+            <canvas v-if="showSpectrum" ref="spectrumCanvas" class="am-spectrum" />
 
-          <!-- 底部控制区：极简进度条 + 对称 5 键播控 + 低干扰 3 图标底栏 -->
-          <footer class="np-dock">
-            <canvas v-if="showSpectrum" ref="spectrumCanvas" class="spectrum-canvas" />
-
-            <!-- Apple Music 风格纤细进度条 -->
-            <div class="np-progress-wrap">
-              <div class="np-slider-box" :class="{ dragging: isSeekingUi }">
-                <div class="np-slider-track">
-                  <div class="np-slider-fill" :style="{ width: `${progressPercent}%` }" />
+            <!-- Apple Music 标志性无圆点胶囊进度条 -->
+            <div class="am-scrubber-wrap">
+              <div class="am-scrubber" :class="{ dragging: isSeekingUi }">
+                <div class="am-scrubber-track">
+                  <div class="am-scrubber-fill" :style="{ width: `${progressPercent}%` }" />
                 </div>
                 <input
                   type="range"
-                  class="np-range-input"
+                  class="am-scrubber-input"
                   min="0"
                   :max="Math.max(1, durationMs)"
                   :value="displayPositionMs"
@@ -1508,64 +1803,51 @@ onUnmounted(() => {
                   @pointercancel="handleSeekEnd"
                 />
               </div>
-              <div class="np-time-row">
+              <div class="am-time-row">
                 <span>{{ formatTime(displayPositionMs) }}</span>
-                <span v-if="formatBadge && playerCenterMode === 'lyric'" class="np-inline-quality">
-                  {{ formatBadge }}
-                </span>
+                <span v-if="qualityBadgeText" class="am-quality-pill">{{ qualityBadgeText }}</span>
                 <span>-{{ formatTime(remainingMs) }}</span>
               </div>
             </div>
 
-            <!-- 主 5 键对称播控 -->
-            <div class="np-transport">
-              <button
-                class="np-ctrl-sm"
-                :class="{ active: shuffleMode === 'on' }"
-                title="随机播放"
-                @click="toggleShuffleMode"
-              >
-                <MobileIcon name="shuffle" :size="20" />
+            <!-- 标志性裸图标 3 键播控 -->
+            <div class="am-transport">
+              <button class="am-trans-btn side" title="上一曲" @click="skipPrev">
+                <MobileIcon name="prev" :size="36" />
               </button>
-              <button class="np-ctrl-md" title="上一曲" @click="skipPrev">
-                <MobileIcon name="prev" :size="30" />
+              <button class="am-trans-btn main" title="播放/暂停" @click="togglePlay">
+                <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="48" />
               </button>
-              <button class="np-ctrl-play" title="播放/暂停" @click="togglePlay">
-                <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="30" />
-              </button>
-              <button class="np-ctrl-md" title="下一曲" @click="skipNext">
-                <MobileIcon name="next" :size="30" />
-              </button>
-              <button
-                class="np-ctrl-sm"
-                :class="{ active: repeatMode !== 'off' }"
-                title="循环模式"
-                @click="cycleRepeatMode"
-              >
-                <MobileIcon :name="repeatMode === 'one' ? 'repeat-one' : 'repeat'" :size="20" />
+              <button class="am-trans-btn side" title="下一曲" @click="skipNext">
+                <MobileIcon name="next" :size="36" />
               </button>
             </div>
 
-            <!-- 底部 3 图标工具栏（模仿 Apple Music 安静克制的布局） -->
-            <div class="np-footer-tools">
+            <!-- 底部 3 图标工具栏：歌词 / 音效 / 待播清单 -->
+            <div class="am-np-footer">
               <button
-                class="np-tool-btn"
+                class="am-np-tool"
                 :class="{ active: playerCenterMode === 'lyric' }"
-                title="歌词/封面切换"
+                title="歌词"
                 @click="playerCenterMode = playerCenterMode === 'lyric' ? 'cover' : 'lyric'"
               >
-                <MobileIcon name="lyrics" :size="21" />
+                <MobileIcon name="lyrics" :size="20" />
               </button>
               <button
-                class="np-tool-btn"
+                class="am-np-tool"
                 :class="{ active: eqEnabled || normalizationEnabled }"
                 title="音效与功耗"
                 @click="activeDrawer = 'dsp'"
               >
-                <MobileIcon name="eq" :size="21" />
+                <MobileIcon name="eq" :size="20" />
               </button>
-              <button class="np-tool-btn" title="播放队列" @click="activeDrawer = 'queue'">
-                <MobileIcon name="queue" :size="21" />
+              <button
+                class="am-np-tool"
+                :class="{ active: activeDrawer === 'queue' }"
+                title="待播清单"
+                @click="activeDrawer = 'queue'"
+              >
+                <MobileIcon name="queue" :size="20" />
               </button>
             </div>
           </footer>
@@ -1574,36 +1856,58 @@ onUnmounted(() => {
     </Transition>
 
     <!-- 弹层遮罩 -->
-    <div v-if="activeDrawer !== 'none'" class="drawer-backdrop" @click="activeDrawer = 'none'" />
+    <div v-if="activeDrawer !== 'none'" class="am-backdrop" @click="activeDrawer = 'none'" />
 
-    <!-- 播放队列抽屉 -->
+    <!-- 待播清单抽屉（内含随机 / 循环模式切换，保持主播放页极简） -->
     <section
       v-if="activeDrawer === 'queue'"
-      class="drawer-sheet drawer-scroll"
+      class="am-sheet scrollable"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
-      <div class="drawer-handle" />
-      <div class="drawer-header-row">
-        <h3 class="drawer-title">播放队列（{{ queueItems.length }}）</h3>
-        <button class="text-action" @click="getAndroidBridge()?.clearQueue()">清空</button>
+      <div class="am-sheet-handle" />
+      <div class="am-sheet-head">
+        <div>
+          <h3 class="am-sheet-title">待播清单</h3>
+          <p class="am-sheet-sub">{{ queueItems.length }} 首歌曲</p>
+        </div>
+        <div class="am-queue-modes">
+          <button
+            class="am-mode-pill"
+            :class="{ active: shuffleMode === 'on' }"
+            title="随机播放"
+            @click="toggleShuffleMode"
+          >
+            <MobileIcon name="shuffle" :size="17" />
+          </button>
+          <button
+            class="am-mode-pill"
+            :class="{ active: repeatMode !== 'off' }"
+            title="循环模式"
+            @click="cycleRepeatMode"
+          >
+            <MobileIcon :name="repeatMode === 'one' ? 'repeat-one' : 'repeat'" :size="17" />
+          </button>
+          <button class="am-text-red-btn" @click="getAndroidBridge()?.clearQueue()">清空</button>
+        </div>
       </div>
-      <div v-if="queueItems.length === 0" class="inline-status">队列为空</div>
+      <div v-if="queueItems.length === 0" class="am-status-note">队列为空</div>
       <div
         v-for="(item, idx) in queueItems"
         :key="`${item.id}_${idx}`"
-        class="track-row compact"
+        class="am-track-row"
         :class="{ current: idx === currentIndex }"
         @click="getAndroidBridge()?.playQueueIndex(idx); activeDrawer = 'none'"
       >
-        <div class="row-info">
-          <div class="row-title">{{ item.title }}</div>
-          <div class="row-sub">
-            <span class="mini-tag" :class="item.source">{{ platformLabel(item.source) }}</span>
-            {{ item.artist }}
-          </div>
+        <div class="am-row-art sm">
+          <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
+          <MobileIcon v-else name="music" :size="16" class="am-art-placeholder-icon" />
         </div>
-        <button class="row-more" @click.stop="getAndroidBridge()?.removeQueueIndex(idx)">
-          <MobileIcon name="close" :size="16" />
+        <div class="am-track-body">
+          <div class="am-track-title">{{ item.title }}</div>
+          <div class="am-track-sub">{{ item.artist }} · {{ platformLabel(item.source) }}</div>
+        </div>
+        <button class="am-row-action" title="移除" @click.stop="getAndroidBridge()?.removeQueueIndex(idx)">
+          <MobileIcon name="close" :size="15" />
         </button>
       </div>
     </section>
@@ -1611,149 +1915,194 @@ onUnmounted(() => {
     <!-- 更多菜单抽屉 -->
     <section
       v-if="activeDrawer === 'more'"
-      class="drawer-sheet"
+      class="am-sheet"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
-      <div class="drawer-handle" />
-      <h3 class="drawer-title">曲目与显示</h3>
-      <button class="menu-row" @click="manualMatchOnlineLyric">在线匹配逐字歌词（NCM / QM / KG）</button>
-      <button class="menu-row" @click="activeDrawer = 'lyric'">导入或粘贴歌词</button>
-      <button class="menu-row" @click="activeDrawer = 'dsp'">Rust DSP 与功耗设置</button>
-      <button class="menu-row" @click="activeDrawer = 'url'">播放网络直链</button>
-      <button class="menu-row" @click="handlePickAudio">选择本地音频文件</button>
+      <div class="am-sheet-handle" />
+      <div class="am-more-header">
+        <div class="am-row-art">
+          <img v-if="coverUrl" :src="coverUrl" alt="" />
+          <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
+        </div>
+        <div class="am-track-body">
+          <div class="am-track-title">{{ title }}</div>
+          <div class="am-track-sub">{{ artist }}</div>
+        </div>
+      </div>
+      <div class="am-inset-group compact">
+        <button class="am-table-row btn" @click="toggleShuffleMode">
+          <span class="am-table-label">随机播放</span>
+          <span class="am-table-val">{{ shuffleMode === "on" ? "开启" : "关闭" }}</span>
+        </button>
+        <button class="am-table-row btn" @click="cycleRepeatMode">
+          <span class="am-table-label">循环模式</span>
+          <span class="am-table-val">
+            {{ repeatMode === "list" ? "列表循环" : repeatMode === "one" ? "单曲循环" : "播完停止" }}
+          </span>
+        </button>
+        <button class="am-table-row btn" @click="manualMatchOnlineLyric">
+          <span class="am-table-label">在线匹配逐字歌词</span>
+          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+        </button>
+        <button class="am-table-row btn" @click="activeDrawer = 'lyric'">
+          <span class="am-table-label">导入或粘贴歌词</span>
+          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+        </button>
+        <button class="am-table-row btn" @click="activeDrawer = 'dsp'">
+          <span class="am-table-label">音效与功耗设置</span>
+          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+        </button>
+        <button class="am-table-row btn" @click="activeDrawer = 'url'">
+          <span class="am-table-label">播放网络直链</span>
+          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+        </button>
+        <button class="am-table-row btn last" @click="handlePickAudio">
+          <span class="am-table-label">选择本地音频文件</span>
+          <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+        </button>
+      </div>
     </section>
 
     <!-- 歌词导入/粘贴抽屉 -->
     <section
       v-if="activeDrawer === 'lyric'"
-      class="drawer-sheet"
+      class="am-sheet"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
-      <div class="drawer-handle" />
-      <h3 class="drawer-title">歌词管理</h3>
-      <div class="drawer-grid">
-        <button class="pill-btn primary" @click="manualMatchOnlineLyric">在线匹配逐字</button>
-        <button class="pill-btn" @click="handlePickLyric">选择本地歌词文件</button>
+      <div class="am-sheet-handle" />
+      <h3 class="am-sheet-title spaced">歌词管理</h3>
+      <div class="am-action-pair compact">
+        <button class="am-tint-btn" @click="manualMatchOnlineLyric">在线匹配逐字</button>
+        <button class="am-neutral-btn" @click="handlePickLyric">选择本地文件</button>
       </div>
-      <div class="drawer-grid">
-        <button class="pill-btn" @click="showTranslation = !showTranslation">
-          翻译：{{ showTranslation ? "开" : "关" }}
-        </button>
-        <button class="pill-btn" @click="showRomanization = !showRomanization">
-          音译：{{ showRomanization ? "开" : "关" }}
-        </button>
+      <div class="am-inset-group compact">
+        <div class="am-table-row" @click="showTranslation = !showTranslation">
+          <span class="am-table-label">显示翻译</span>
+          <span class="ios-switch" :class="{ on: showTranslation }" />
+        </div>
+        <div class="am-table-row last" @click="showRomanization = !showRomanization">
+          <span class="am-table-label">显示音译</span>
+          <span class="ios-switch" :class="{ on: showRomanization }" />
+        </div>
       </div>
       <textarea
         v-model="pasteLyricInput"
-        class="lyric-textarea"
-        placeholder="直接粘贴 LRC / YRC / QRC / TTML 歌词文本…"
+        class="am-textarea"
+        placeholder="粘贴 LRC / YRC / QRC / TTML 歌词文本…"
       />
-      <button class="pill-btn primary full-btn" @click="handlePasteLyric">应用粘贴的歌词</button>
+      <button class="am-solid-btn full" @click="handlePasteLyric">应用歌词</button>
     </section>
 
     <!-- 直链输入抽屉 -->
     <section
       v-if="activeDrawer === 'url'"
-      class="drawer-sheet"
+      class="am-sheet"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
-      <div class="drawer-handle" />
-      <h3 class="drawer-title">播放网络直链</h3>
-      <div class="input-group">
+      <div class="am-sheet-handle" />
+      <h3 class="am-sheet-title spaced">播放网络直链</h3>
+      <div class="am-url-row">
         <input
           v-model="urlInput"
           type="url"
-          class="text-input"
+          class="am-url-input"
           placeholder="输入 FLAC / MP3 / OGG / WAV 直链"
           @keyup.enter="handleLoadUrl"
         />
-        <button class="pill-btn primary" @click="handleLoadUrl">播放</button>
+        <button class="am-solid-btn sm" @click="handleLoadUrl">播放</button>
       </div>
     </section>
 
     <!-- DSP + 功耗抽屉 -->
     <section
       v-if="activeDrawer === 'dsp'"
-      class="drawer-sheet drawer-scroll"
+      class="am-sheet scrollable"
       :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
     >
-      <div class="drawer-handle" />
-      <h3 class="drawer-title">Rust DSP 与功耗模式</h3>
-      <div class="segment-row compact">
-        <button class="segment-pill" :class="{ active: powerMode === 'eco' }" @click="applyPowerMode('eco')">
+      <div class="am-sheet-handle" />
+      <h3 class="am-sheet-title spaced">音效与功耗</h3>
+      <div class="am-segmented modal">
+        <button class="am-seg-item" :class="{ active: powerMode === 'eco' }" @click="applyPowerMode('eco')">
           省电
         </button>
-        <button class="segment-pill" :class="{ active: powerMode === 'balanced' }" @click="applyPowerMode('balanced')">
+        <button class="am-seg-item" :class="{ active: powerMode === 'balanced' }" @click="applyPowerMode('balanced')">
           均衡 12fps
         </button>
-        <button class="segment-pill" :class="{ active: powerMode === 'vivid' }" @click="applyPowerMode('vivid')">
+        <button class="am-seg-item" :class="{ active: powerMode === 'vivid' }" @click="applyPowerMode('vivid')">
           流畅 30fps
         </button>
       </div>
-      <div class="setting-row" @click="toggleSpectrum">
-        <span>底部 FFT 频谱</span>
-        <span class="chip" :class="{ on: showSpectrum }">{{ showSpectrum ? "开" : "关" }}</span>
+      <div class="am-inset-group compact">
+        <div class="am-table-row" @click="toggleSpectrum">
+          <span class="am-table-label">底部频谱可视化</span>
+          <span class="ios-switch" :class="{ on: showSpectrum }" />
+        </div>
+        <div class="am-table-row" @click="toggleNormalization">
+          <span class="am-table-label">音量均衡</span>
+          <span class="ios-switch" :class="{ on: normalizationEnabled }" />
+        </div>
+        <div class="am-table-row last" @click="toggleEq">
+          <span class="am-table-label">10 段均衡器</span>
+          <span class="ios-switch" :class="{ on: eqEnabled }" />
+        </div>
       </div>
-      <div class="setting-row" @click="toggleNormalization">
-        <span>响度均衡（Normalization）</span>
-        <span class="chip" :class="{ on: normalizationEnabled }">{{ normalizationEnabled ? "开" : "关" }}</span>
-      </div>
-      <div class="setting-row" @click="toggleEq">
-        <span>10 段均衡器（EQ）</span>
-        <span class="chip" :class="{ on: eqEnabled }">{{ eqEnabled ? "开" : "关" }}</span>
-      </div>
-      <div class="preset-row">
+      <div class="am-preset-strip">
         <button
           v-for="preset in EQ_PRESETS"
           :key="preset.name"
-          class="preset-btn"
+          class="am-preset-pill"
           @click="applyEqPreset(preset.gains)"
         >
           {{ preset.name }}
         </button>
       </div>
-      <div class="eq-grid">
-        <div v-for="(label, idx) in EQ_LABELS" :key="label" class="eq-item">
-          <span class="eq-val">{{ eqBands[idx] > 0 ? `+${eqBands[idx]}` : eqBands[idx] }}</span>
+      <div class="am-eq-grid">
+        <div v-for="(label, idx) in EQ_LABELS" :key="label" class="am-eq-cell">
+          <span class="am-eq-val">{{ eqBands[idx] > 0 ? `+${eqBands[idx]}` : eqBands[idx] }}</span>
           <input
             type="range"
-            class="eq-slider"
+            class="ios-range"
             min="-12"
             max="12"
             step="1"
             :value="eqBands[idx]"
             @input="updateEqBand(idx, Number(($event.target as HTMLInputElement).value))"
           />
-          <span class="eq-label">{{ label }}</span>
+          <span class="am-eq-label">{{ label }}</span>
         </div>
       </div>
-      <div class="param-block">
-        <div class="param-label">倍速：{{ speed.toFixed(2) }}x</div>
-        <input type="range" class="apple-slider" min="0.5" max="2" step="0.05" :value="speed" @input="updateSpeed" />
-      </div>
-      <div class="param-block">
-        <div class="param-label">变调：{{ pitch > 0 ? `+${pitch}` : pitch }} 半音</div>
-        <input type="range" class="apple-slider" min="-12" max="12" step="1" :value="pitch" @input="updatePitch" />
-      </div>
-      <div v-if="powerMode !== 'eco'" class="param-block">
-        <div class="param-label">背景引擎</div>
-        <div class="preset-row">
-          <button
-            v-for="mode in (['mesh', 'isolation', 'titanium'] as PlayerBgRenderer[])"
-            :key="mode"
-            class="preset-btn"
-            :class="{ active: bgEngine === mode }"
-            @click="bgEngine = mode"
-          >
-            {{ mode }}
-          </button>
+      <div class="am-inset-group compact">
+        <div class="am-slider-row">
+          <div class="am-slider-head">
+            <span>播放倍速</span>
+            <span class="am-slider-val">{{ speed.toFixed(2) }}×</span>
+          </div>
+          <input type="range" class="ios-range" min="0.5" max="2" step="0.05" :value="speed" @input="updateSpeed" />
         </div>
+        <div class="am-slider-row last">
+          <div class="am-slider-head">
+            <span>音高变调</span>
+            <span class="am-slider-val">{{ pitch > 0 ? `+${pitch}` : pitch }} 半音</span>
+          </div>
+          <input type="range" class="ios-range" min="-12" max="12" step="1" :value="pitch" @input="updatePitch" />
+        </div>
+      </div>
+      <div v-if="powerMode !== 'eco'" class="am-preset-strip">
+        <button
+          v-for="mode in (['mesh', 'isolation', 'titanium'] as PlayerBgRenderer[])"
+          :key="mode"
+          class="am-preset-pill"
+          :class="{ active: bgEngine === mode }"
+          @click="bgEngine = mode"
+        >
+          {{ mode }}
+        </button>
       </div>
     </section>
 
-    <!-- 轻量 Toast -->
+    <!-- 轻量 Apple 风格 Toast -->
     <Transition name="fade">
-      <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
+      <div v-if="toastText" class="am-toast">{{ toastText }}</div>
     </Transition>
   </div>
 </template>
@@ -1772,9 +2121,11 @@ body,
   padding: 0;
   overflow: hidden;
   font-family:
-    -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "HarmonyOS Sans", sans-serif;
-  background: #0b0d12;
-  color: #f4f6fb;
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
+    "Noto Sans SC", "HarmonyOS Sans", sans-serif;
+  background: #000000;
+  color: #ffffff;
+  -webkit-font-smoothing: antialiased;
 }
 button {
   font: inherit;
@@ -1784,62 +2135,121 @@ button {
 </style>
 
 <style scoped>
-.app-shell {
+/* 设计令牌：纯正 Apple Music 深色模式 */
+.am-shell {
+  --am-red: #fa2d48;
+  --am-red-tint: rgba(250, 45, 72, 0.16);
+  --am-bg: #000000;
+  --am-surface: #1c1c1e;
+  --am-surface-2: #2c2c2e;
+  --am-sep: rgba(255, 255, 255, 0.11);
+  --am-label: #ffffff;
+  --am-label-2: rgba(235, 235, 245, 0.6);
+  --am-label-3: rgba(235, 235, 245, 0.36);
+
   position: relative;
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #0b0d12;
+  background: var(--am-bg);
+  color: var(--am-label);
 }
 
-.main-viewport {
+.am-viewport {
   width: 100%;
   height: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
 }
 
-.tab-page {
-  padding: 6px 16px 20px;
+.am-page {
+  position: relative;
+  padding: 0 20px 24px;
 }
 
-.page-header {
+.am-top-bar {
+  height: 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 0 12px;
 }
 
-.page-title {
-  margin: 0;
-  font-size: 28px;
-  font-weight: 800;
-  letter-spacing: -0.5px;
+.am-top-spacer {
+  flex: 1;
 }
 
-.page-sub {
-  margin: 2px 0 0;
-  font-size: 12px;
-  color: rgba(244, 246, 251, 0.56);
+.am-top-spacer-lg {
+  height: 36px;
 }
 
-.header-pills {
+.am-top-actions {
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 14px;
 }
 
-.circle-action {
-  width: 38px;
-  height: 38px;
+.am-large-title {
+  margin: 0 0 14px;
+  font-size: 34px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.12;
+}
+
+.am-large-title.sub {
+  margin-top: 2px;
+}
+
+.am-nav-bar {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-left: -8px;
+}
+
+.am-nav-bar.relative,
+.relative {
+  position: relative;
+  z-index: 2;
+}
+
+.am-nav-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: none;
+  background: transparent;
+  color: var(--am-red);
+  font-size: 17px;
+  font-weight: 400;
+  padding: 6px 4px;
+}
+
+.am-nav-text-action,
+.am-text-red-btn {
+  border: none;
+  background: transparent;
+  color: var(--am-red);
+  font-size: 16px;
+  font-weight: 400;
+  padding: 4px 0;
+}
+
+.am-icon-red-btn {
+  width: 34px;
+  height: 34px;
+  border: none;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.08);
+  background: transparent;
+  color: var(--am-red);
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 
-.circle-action.spinning {
+.am-icon-red-btn.spinning {
   animation: spin 1s linear infinite;
 }
 
@@ -1849,536 +2259,939 @@ button {
   }
 }
 
-.segment-row {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 12px;
-  overflow-x: auto;
-  scrollbar-width: none;
+/* 资料库顶部 Apple Music 分类列表 */
+.am-category-list {
+  margin: 2px 0 28px;
+  border-top: 0.5px solid var(--am-sep);
 }
 
-.segment-row.compact {
-  margin: 6px 0 12px;
-}
-
-.segment-pill {
-  padding: 6px 14px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.72);
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.segment-pill.active {
-  background: #ff5a5f;
-  border-color: #ff5a5f;
-  color: #fff;
-}
-
-.permission-card {
-  margin-top: 28px;
-  padding: 28px 20px;
-  border-radius: 20px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  text-align: center;
-}
-
-.perm-icon {
-  width: 56px;
-  height: 56px;
-  border-radius: 16px;
-  background: rgba(255, 90, 95, 0.2);
-  color: #ff8a8d;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 12px;
-}
-
-.perm-title {
-  font-size: 17px;
-  font-weight: 700;
-}
-
-.perm-desc {
-  margin: 8px 0 18px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: rgba(255, 255, 255, 0.62);
-}
-
-.perm-actions {
-  display: flex;
-  justify-content: center;
-  gap: 10px;
-}
-
-.inline-status {
-  padding: 18px 0;
-  text-align: center;
-  font-size: 13px;
-  color: rgba(255, 255, 255, 0.58);
-}
-
-.empty-block {
-  padding: 40px 16px;
-  text-align: center;
-  color: rgba(255, 255, 255, 0.55);
-  font-size: 13px;
-}
-
-.subview-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 0 12px;
-}
-
-.subview-title {
-  flex: 1;
-  font-size: 16px;
-  font-weight: 700;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.play-all-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 12px;
-  border: none;
-  border-radius: 999px;
-  background: #ff5a5f;
-  color: #fff;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.track-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.track-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 8px 6px;
-  border-radius: 12px;
-}
-
-.track-row:active {
-  background: rgba(255, 255, 255, 0.08);
-}
-
-.track-row.current .row-title {
-  color: #ff7a7e;
-}
-
-.track-row.compact {
-  padding: 10px 4px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 0;
-}
-
-.row-cover {
-  width: 48px;
-  height: 48px;
-  flex-shrink: 0;
-  border-radius: 10px;
-  overflow: hidden;
-  background: rgba(255, 255, 255, 0.08);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.row-cover.round {
-  border-radius: 999px;
-}
-
-.row-cover img {
+.am-category-row {
   width: 100%;
-  height: 100%;
-  object-fit: cover;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
 }
 
-.row-cover-icon {
-  color: rgba(255, 255, 255, 0.45);
+.am-category-row:active {
+  background: rgba(255, 255, 255, 0.08);
 }
 
-.row-info {
+.am-cat-icon {
+  width: 28px;
+  color: var(--am-red);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.am-cat-body {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 0;
+  border-bottom: 0.5px solid var(--am-sep);
+}
+
+.am-category-row.last .am-cat-body {
+  border-bottom: 0.5px solid var(--am-sep);
+}
+
+.am-cat-label {
+  flex: 1;
+  font-size: 20px;
+  font-weight: 400;
+  letter-spacing: -0.015em;
+}
+
+.am-cat-count {
+  font-size: 16px;
+  color: var(--am-label-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.am-chevron {
+  color: var(--am-label-3);
+  flex-shrink: 0;
+}
+
+/* 区块标题 */
+.am-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin: 22px 0 12px;
+}
+
+.am-section-head.compact {
+  margin-top: 18px;
+}
+
+.am-section-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+/* 2 列纯洁专辑/歌单封面网格 */
+.am-album-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 16px;
+}
+
+.am-album-card {
   min-width: 0;
 }
 
-.row-title {
-  font-size: 15px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.am-album-card:active .am-album-art-wrap {
+  transform: scale(0.97);
 }
 
-.row-sub {
-  margin-top: 2px;
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.56);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.mini-tag {
-  font-size: 9px;
-  font-weight: 700;
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.14);
-  color: rgba(255, 255, 255, 0.85);
-}
-
-.mini-tag.ncm {
-  background: rgba(239, 68, 68, 0.25);
-  color: #fca5a5;
-}
-
-.mini-tag.qm {
-  background: rgba(34, 197, 94, 0.25);
-  color: #86efac;
-}
-
-.mini-tag.kg {
-  background: rgba(59, 130, 246, 0.25);
-  color: #93c5fd;
-}
-
-.row-time {
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  color: rgba(255, 255, 255, 0.42);
-}
-
-.row-more {
-  width: 30px;
-  height: 30px;
-  border: none;
-  border-radius: 999px;
-  background: transparent;
-  color: rgba(255, 255, 255, 0.55);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-/* 发现歌单 */
-.playlist-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 14px;
-}
-
-.playlist-cover-wrap {
-  position: relative;
+.am-album-art-wrap {
   aspect-ratio: 1;
-  border-radius: 14px;
+  border-radius: 10px;
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--am-surface);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+  transition: transform 0.14s ease;
 }
 
-.playlist-cover {
+.am-album-art {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
 }
 
-.play-count-badge {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  font-size: 10px;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.56);
-  color: #fff;
+.am-album-art.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--am-label-3);
 }
 
-.playlist-name {
-  margin-top: 6px;
-  font-size: 13px;
-  line-height: 1.35;
+.am-album-title {
+  margin-top: 7px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.28;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.am-album-title.two-line {
+  white-space: normal;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+}
+
+.am-album-artist {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--am-label-2);
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.playlist-detail-header {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-
-.playlist-hero {
+/* 发现页横向精选轮播 */
+.am-carousel {
   display: flex;
   gap: 14px;
-  margin-bottom: 16px;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  margin: 0 -20px;
+  padding: 0 20px 6px;
+  scrollbar-width: none;
 }
 
-.playlist-hero-cover {
-  width: 108px;
-  height: 108px;
-  border-radius: 14px;
-  object-fit: cover;
+.am-carousel::-webkit-scrollbar {
+  display: none;
+}
+
+.am-editorial-card {
+  width: 238px;
   flex-shrink: 0;
+  scroll-snap-align: start;
 }
 
-.playlist-hero-meta {
+.am-editorial-kicker {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--am-label-2);
+  text-transform: uppercase;
+}
+
+.am-editorial-heading {
+  margin: 2px 0 8px;
+  font-size: 17px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.am-editorial-art-wrap {
+  aspect-ratio: 1;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--am-surface);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.am-editorial-art {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* 详情页（专辑 / 歌单 / 歌手 / 文件夹） */
+.am-playlist-backdrop {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 390px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.am-playlist-backdrop img {
+  width: 120%;
+  height: 120%;
+  margin: -10%;
+  object-fit: cover;
+  filter: blur(48px) saturate(1.4) brightness(0.5);
+}
+
+.am-playlist-backdrop-fade {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.15) 0%, #000000 100%);
+}
+
+.am-hero {
   display: flex;
   flex-direction: column;
-  justify-content: center;
-  gap: 8px;
+  align-items: center;
+  text-align: center;
+  padding: 6px 8px 22px;
 }
 
-.playlist-hero-title {
-  font-size: 16px;
-  font-weight: 700;
-  line-height: 1.3;
+.am-hero-art-wrap {
+  width: 216px;
+  height: 216px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--am-surface);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.58);
+  margin-bottom: 18px;
 }
 
-.playlist-hero-sub {
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.58);
+.am-hero-art-wrap.round {
+  border-radius: 999px;
 }
 
-/* 搜索 */
-.search-bar {
+.am-hero-art {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.am-hero-art.placeholder {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 44px;
-  padding: 0 6px 0 12px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.09);
-  margin-bottom: 12px;
+  justify-content: center;
+  color: var(--am-label-3);
 }
 
-.search-icon {
-  color: rgba(255, 255, 255, 0.5);
+.am-hero-title {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
 }
 
-.search-input {
-  flex: 1;
+.am-hero-subtitle {
+  margin: 4px 0 0;
+  font-size: 16px;
+  color: var(--am-red);
+}
+
+.am-hero-meta {
+  margin: 4px 0 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--am-label-2);
+}
+
+/* Apple Music 标志性并排双按钮 */
+.am-action-pair {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.am-action-pair.inline {
+  margin: 0 0 16px;
+}
+
+.am-action-pair.compact {
+  margin: 0 0 14px;
+}
+
+.am-tint-btn {
+  height: 46px;
   border: none;
-  background: transparent;
-  color: #fff;
-  font-size: 14px;
-  outline: none;
+  border-radius: 12px;
+  background: var(--am-red-tint);
+  color: var(--am-red);
+  font-size: 16px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
 }
 
-.search-go {
+.am-tint-btn:active {
+  background: rgba(250, 45, 72, 0.28);
+}
+
+.am-neutral-btn {
+  height: 46px;
   border: none;
-  border-radius: 10px;
-  background: #ff5a5f;
-  color: #fff;
-  padding: 7px 14px;
-  font-size: 13px;
+  border-radius: 12px;
+  background: var(--am-surface-2);
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.am-solid-btn {
+  height: 48px;
+  padding: 0 26px;
+  border: none;
+  border-radius: 12px;
+  background: var(--am-red);
+  color: #ffffff;
+  font-size: 16px;
   font-weight: 600;
 }
 
-/* 设置页 */
-.settings-card {
-  padding: 14px 16px;
-  border-radius: 16px;
-  background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+.am-solid-btn.full {
+  width: 100%;
+}
+
+.am-solid-btn.sm {
+  height: 42px;
+  padding: 0 18px;
+  flex-shrink: 0;
+}
+
+.am-link-btn {
+  margin-top: 12px;
+  border: none;
+  background: transparent;
+  color: var(--am-red);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+/* 歌曲列表（细线与标题对齐） */
+.am-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.am-track-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 0;
+}
+
+.am-track-row:active {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.am-track-row.current .am-track-title {
+  color: var(--am-red);
+}
+
+.am-track-num {
+  width: 24px;
+  text-align: center;
+  font-size: 15px;
+  color: var(--am-label-2);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.am-row-art {
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--am-surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.am-row-art.sm {
+  width: 42px;
+  height: 42px;
+}
+
+.am-row-art.round {
+  border-radius: 999px;
+}
+
+.am-row-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.am-art-placeholder-icon {
+  color: var(--am-label-3);
+}
+
+.am-track-body {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 0;
+  border-bottom: 0.5px solid var(--am-sep);
+}
+
+.am-track-title {
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.am-track-sub {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--am-label-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.am-track-dur {
+  font-size: 13px;
+  color: var(--am-label-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.am-row-action {
+  width: 32px;
+  height: 32px;
+  border: none;
+  background: transparent;
+  color: var(--am-label-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* 授权空态 */
+.am-onboard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 36px 16px 24px;
+}
+
+.am-onboard-icon {
+  color: var(--am-red);
   margin-bottom: 14px;
 }
 
-.card-heading {
-  font-size: 13px;
+.am-onboard-title {
+  margin: 0;
+  font-size: 20px;
   font-weight: 700;
-  color: rgba(255, 255, 255, 0.65);
-  margin-bottom: 8px;
 }
 
-.tool-grid {
+.am-onboard-desc {
+  margin: 8px 0 22px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--am-label-2);
+  max-width: 280px;
+}
+
+.am-status-note {
+  padding: 20px 0;
+  text-align: center;
+  font-size: 14px;
+  color: var(--am-label-2);
+}
+
+.am-empty {
+  padding: 48px 12px;
+  text-align: center;
+  font-size: 15px;
+  color: var(--am-label-2);
+}
+
+/* 搜索页 */
+.am-search-box {
+  height: 38px;
+  border-radius: 10px;
+  background: var(--am-surface);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  margin-bottom: 12px;
+}
+
+.am-search-icon {
+  color: var(--am-label-2);
+  flex-shrink: 0;
+}
+
+.am-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: #ffffff;
+  font-size: 16px;
+  outline: none;
+}
+
+.am-search-input::placeholder {
+  color: var(--am-label-2);
+}
+
+.am-search-clear {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(235, 235, 245, 0.3);
+  color: #000000;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* iOS 分段控制器 */
+.am-segmented {
+  display: flex;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--am-surface);
+  margin-bottom: 14px;
+}
+
+.am-segmented.inside {
+  background: #2c2c2e;
+  margin-bottom: 0;
+}
+
+.am-segmented.modal {
+  background: #2c2c2e;
+  margin-bottom: 14px;
+}
+
+.am-seg-item {
+  flex: 1;
+  height: 30px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--am-label-2);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.am-seg-item.active {
+  background: #636366;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* Apple Music 浏览类别瓷砖 */
+.am-browse-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 
-/* 悬浮 Mini Player */
-.mini-player {
+.am-browse-tile {
+  height: 98px;
+  border: none;
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  text-align: left;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.am-browse-tile:active {
+  transform: scale(0.97);
+}
+
+.am-browse-label {
+  font-size: 16px;
+  font-weight: 700;
+  color: #ffffff;
+  letter-spacing: -0.01em;
+}
+
+/* iOS Grouped Inset Table 设置页 */
+.am-group-label {
+  margin: 22px 0 8px 14px;
+  font-size: 13px;
+  color: var(--am-label-2);
+  letter-spacing: 0.02em;
+}
+
+.am-group-footer {
+  margin: 8px 14px 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--am-label-2);
+}
+
+.am-inset-group {
+  border-radius: 12px;
+  background: var(--am-surface);
+  overflow: hidden;
+}
+
+.am-inset-group.compact {
+  margin-bottom: 12px;
+}
+
+.am-group-pad {
+  padding: 10px 14px;
+  border-bottom: 0.5px solid var(--am-sep);
+}
+
+.am-table-row {
+  width: 100%;
+  min-height: 48px;
+  padding: 0 16px;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  text-align: left;
+  position: relative;
+}
+
+.am-table-row:not(.last)::after {
+  content: "";
+  position: absolute;
+  left: 16px;
+  right: 0;
+  bottom: 0;
+  height: 0.5px;
+  background: var(--am-sep);
+}
+
+.am-table-row.btn:active {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.am-table-label {
+  font-size: 16px;
+  font-weight: 400;
+  color: #ffffff;
+}
+
+.am-table-label.red {
+  color: var(--am-red);
+}
+
+.am-table-val {
+  font-size: 15px;
+  color: var(--am-label-2);
+}
+
+/* 纯正 iOS 开关 */
+.ios-switch {
+  width: 51px;
+  height: 31px;
+  border-radius: 999px;
+  background: rgba(120, 120, 128, 0.36);
+  position: relative;
+  transition: background 0.2s ease;
+  flex-shrink: 0;
+}
+
+.ios-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 27px;
+  height: 27px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25);
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ios-switch.on {
+  background: #34c759;
+}
+
+.ios-switch.on::after {
+  transform: translateX(20px);
+}
+
+.am-preset-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.am-preset-pill {
+  flex: 1;
+  min-width: 54px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: var(--am-surface-2);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.am-preset-pill.active {
+  background: var(--am-red);
+}
+
+.am-slider-row {
+  padding: 12px 16px;
+  position: relative;
+}
+
+.am-slider-row:not(.last)::after {
+  content: "";
+  position: absolute;
+  left: 16px;
+  right: 0;
+  bottom: 0;
+  height: 0.5px;
+  background: var(--am-sep);
+}
+
+.am-slider-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 15px;
+  margin-bottom: 6px;
+}
+
+.am-slider-val {
+  color: var(--am-label-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ios-range {
+  width: 100%;
+  accent-color: #fa2d48;
+}
+
+/* ==================== 悬浮磨砂 Mini Player ==================== */
+.am-mini-player {
   position: fixed;
   left: 10px;
   right: 10px;
   height: 58px;
-  border-radius: 16px;
-  background: rgba(26, 29, 41, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  border-radius: 14px;
+  background: rgba(36, 36, 38, 0.88);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 0.5px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 8px 0 8px;
+  padding: 0 8px 0 9px;
   overflow: hidden;
-  z-index: 15;
+  z-index: 20;
 }
 
-.mini-progress-track {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  background: rgba(255, 255, 255, 0.08);
-}
-
-.mini-progress-fill {
-  height: 100%;
-  background: #ff5a5f;
-}
-
-.mini-cover {
-  width: 42px;
-  height: 42px;
-  border-radius: 10px;
+.am-mini-cover {
+  width: 40px;
+  height: 40px;
+  border-radius: 7px;
   overflow: hidden;
   background: rgba(255, 255, 255, 0.1);
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
-.mini-cover img {
+.am-mini-cover img {
   width: 100%;
   height: 100%;
   object-fit: cover;
 }
 
-.mini-meta {
+.am-mini-text {
   flex: 1;
   min-width: 0;
 }
 
-.mini-title {
-  font-size: 14px;
-  font-weight: 600;
+.am-mini-title {
+  font-size: 15px;
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.mini-artist {
-  font-size: 11px;
-  color: rgba(255, 255, 255, 0.58);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.mini-btn {
+.am-mini-btn {
   width: 38px;
   height: 38px;
   border: none;
   background: transparent;
-  color: #fff;
+  color: #ffffff;
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 
-/* 底部导航 */
-.bottom-nav {
+.am-mini-progress {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 1.5px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.am-mini-progress-fill {
+  height: 100%;
+  background: rgba(255, 255, 255, 0.55);
+}
+
+/* ==================== 底部磨砂 Tab 栏 ==================== */
+.am-tab-bar {
   position: fixed;
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(14, 16, 23, 0.96);
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(16, 16, 18, 0.9);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border-top: 0.5px solid rgba(255, 255, 255, 0.1);
   display: flex;
-  z-index: 16;
+  z-index: 21;
 }
 
-.nav-item {
+.am-tab-item {
   flex: 1;
-  height: 58px;
+  height: 52px;
   border: none;
   background: transparent;
-  color: rgba(255, 255, 255, 0.48);
+  color: rgba(235, 235, 245, 0.45);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 2px;
 }
 
-.nav-item.active {
-  color: #ff696e;
+.am-tab-item.active {
+  color: var(--am-red);
 }
 
-.nav-label {
+.am-tab-label {
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
-/* 全屏 Now Playing 播放器 */
-.now-playing {
+/* ==================== Apple Music 全屏播放页 ==================== */
+.am-np {
   position: fixed;
   inset: 0;
   z-index: 30;
   overflow: hidden;
-  background: #0b0d12;
+  background: #0c0c0e;
   --lp-color: #ffffff;
   --lp-sub-font-size: 0.56em;
-  --lyric-line-padding-x: 20px;
+  --lyric-line-padding-x: 24px;
 }
 
-.np-bg {
+.am-np-bg {
   position: absolute;
   inset: 0;
   overflow: hidden;
-  background: radial-gradient(circle at 20% 20%, #26294a 0%, #10121c 55%, #08090f 100%);
+  background: radial-gradient(circle at 30% 25%, #2b2235 0%, #111116 58%, #070709 100%);
 }
 
-.static-cover-bg {
+.am-np-static-bg {
   position: absolute;
-  inset: -14%;
-  width: 128%;
-  height: 128%;
+  inset: -16%;
+  width: 132%;
+  height: 132%;
   object-fit: cover;
-  filter: blur(56px) saturate(1.35) brightness(0.58);
+  filter: blur(64px) saturate(1.55) brightness(0.56);
   pointer-events: none;
   transform: translateZ(0);
 }
 
-.np-scrim {
+.am-np-scrim {
   position: absolute;
   inset: 0;
   background: linear-gradient(
     180deg,
-    rgba(0, 0, 0, 0.28) 0%,
-    rgba(0, 0, 0, 0.14) 48%,
-    rgba(0, 0, 0, 0.62) 100%
+    rgba(0, 0, 0, 0.22) 0%,
+    rgba(0, 0, 0, 0.12) 45%,
+    rgba(0, 0, 0, 0.52) 100%
   );
   pointer-events: none;
 }
 
-.np-content {
+.am-np-inner {
   position: relative;
   z-index: 1;
   width: 100%;
@@ -2387,248 +3200,282 @@ button {
   flex-direction: column;
 }
 
-.np-top-area {
-  padding: 2px 12px 6px;
+.am-np-top-gesture {
+  padding: 0 24px;
 }
 
-.np-grabber {
-  width: 38px;
-  height: 4px;
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.32);
-  margin: 0 auto 8px;
-}
-
-.np-header {
+.am-np-grabber-hit {
+  width: 100%;
+  height: 28px;
+  border: none;
+  background: transparent;
   display: flex;
   align-items: center;
-  gap: 8px;
-}
-
-.np-icon-btn {
-  width: 40px;
-  height: 40px;
-  border: none;
-  border-radius: 999px;
-  background: transparent;
-  color: rgba(255, 255, 255, 0.85);
-  display: inline-flex;
-  align-items: center;
   justify-content: center;
+  padding: 0;
 }
 
-.np-icon-btn:active {
-  background: rgba(255, 255, 255, 0.12);
+.am-np-grabber {
+  width: 38px;
+  height: 5px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.36);
 }
 
-.np-track-pill {
+/* 歌词模式顶部紧凑曲目栏 */
+.am-np-compact-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0 12px;
+}
+
+.am-np-compact-meta {
   flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 4px 8px;
+  gap: 12px;
 }
 
-.np-mini-cover {
-  width: 40px;
-  height: 40px;
+.am-np-thumb {
+  width: 48px;
+  height: 48px;
   flex-shrink: 0;
-  border-radius: 9px;
+  border-radius: 8px;
   overflow: hidden;
   background: rgba(255, 255, 255, 0.14);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.38);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
-.np-mini-cover img {
+.am-np-thumb img {
   width: 100%;
   height: 100%;
   object-fit: cover;
 }
 
-.np-track-text {
+.am-np-compact-text {
   min-width: 0;
-  text-align: left;
 }
 
-.np-title {
-  font-size: 15px;
-  font-weight: 700;
+.am-np-compact-title {
+  font-size: 16px;
+  font-weight: 600;
   line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.np-artist {
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.68);
+.am-np-compact-artist {
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.66);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.np-lyric-stage {
-  flex: 1;
-  min-height: 0;
-  position: relative;
-  font-size: 26px;
-  font-weight: 700;
-  mask-image: linear-gradient(180deg, transparent 0%, #000 7%, #000 90%, transparent 100%);
-  -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 7%, #000 90%, transparent 100%);
-}
-
-.np-empty-lyric {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 14px;
-  font-weight: 500;
-}
-
-.np-empty-title {
-  font-size: 17px;
-  color: rgba(255, 255, 255, 0.72);
-}
-
-.np-empty-actions {
-  display: flex;
-  gap: 10px;
-}
-
-.np-ghost-chip {
-  padding: 8px 16px;
+.am-np-circle-btn {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border: none;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.1);
-  color: #fff;
-  font-size: 13px;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.92);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.np-cover-stage {
+.am-np-circle-btn:active {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+/* 大封面舞台（纯正 Apple Music 比例） */
+.am-np-cover-stage {
+  flex: 1;
+  min-height: 0;
+  padding: 0 28px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.am-np-art-slot {
   flex: 1;
   min-height: 0;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 12px 32px;
-  gap: 20px;
+  padding: 12px 0;
 }
 
-.np-big-cover-wrap {
-  width: min(76vw, 320px);
+.am-np-art-frame {
+  width: min(84vw, 356px, 43vh);
   aspect-ratio: 1;
-  border-radius: 20px;
+  border-radius: 12px;
   overflow: hidden;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
-  transform: scale(0.92);
-  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow: 0 26px 64px rgba(0, 0, 0, 0.56);
+  transform: scale(0.84);
+  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.42s ease;
 }
 
-.np-big-cover-wrap.playing {
+.am-np-art-frame.playing {
   transform: scale(1);
+  box-shadow: 0 32px 72px rgba(0, 0, 0, 0.62);
 }
 
-.np-big-cover {
+.am-np-art-img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
 }
 
-.np-big-cover.placeholder {
+.am-np-art-img.placeholder {
   background: rgba(255, 255, 255, 0.1);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: rgba(255, 255, 255, 0.45);
+  color: rgba(255, 255, 255, 0.4);
 }
 
-.np-meta-chips {
+.am-np-info-bar {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 0 18px;
+}
+
+.am-np-info-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.am-np-title {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.am-np-artist {
+  margin-top: 2px;
+  font-size: 17px;
+  color: rgba(255, 255, 255, 0.66);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 歌词舞台 */
+.am-np-lyric-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  font-size: 27px;
+  font-weight: 700;
+  mask-image: linear-gradient(180deg, transparent 0%, #000 7%, #000 90%, transparent 100%);
+  -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 7%, #000 90%, transparent 100%);
+}
+
+.am-np-empty-lyric {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 16px;
 }
 
-.np-quality-chip {
-  font-size: 11px;
-  padding: 3px 9px;
+.am-np-empty-title {
+  font-size: 18px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.am-np-empty-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.am-np-ghost-btn {
+  padding: 9px 18px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.14);
-  color: rgba(255, 255, 255, 0.88);
+  border: none;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 500;
 }
 
-.np-quality-chip.accent {
-  background: rgba(79, 209, 197, 0.24);
-  color: #a3f7ef;
-}
-
-.return-current-btn {
+.am-return-btn {
   position: absolute;
   left: 50%;
   bottom: 14px;
   transform: translateX(-50%);
   z-index: 5;
-  padding: 6px 16px;
+  padding: 7px 16px;
+  border: none;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(22, 25, 36, 0.82);
-  color: #fff;
-  font-size: 12px;
+  background: rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #ffffff;
+  font-size: 13px;
   font-weight: 600;
 }
 
-/* 底部控制区 */
-.np-dock {
-  padding: 6px 24px 6px;
+/* 底部统一控制区 */
+.am-np-dock {
+  padding: 4px 28px 2px;
 }
 
-.spectrum-canvas {
+.am-spectrum {
   width: 100%;
-  height: 26px;
+  height: 22px;
   display: block;
   margin-bottom: 4px;
 }
 
-.np-progress-wrap {
-  margin-bottom: 12px;
+.am-scrubber-wrap {
+  margin-bottom: 14px;
 }
 
-.np-slider-box {
+.am-scrubber {
   position: relative;
   height: 24px;
   display: flex;
   align-items: center;
 }
 
-.np-slider-track {
+.am-scrubber-track {
   width: 100%;
-  height: 4px;
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.24);
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
   overflow: hidden;
-  transition: height 0.15s ease;
+  transition: height 0.16s ease;
 }
 
-.np-slider-box.dragging .np-slider-track {
-  height: 8px;
+.am-scrubber.dragging .am-scrubber-track {
+  height: 11px;
 }
 
-.np-slider-fill {
+.am-scrubber-fill {
   height: 100%;
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.92);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.88);
 }
 
-.np-range-input {
+.am-scrubber-input {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -2636,348 +3483,260 @@ button {
   margin: 0;
 }
 
-.np-time-row {
+.am-time-row {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  font-size: 11px;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: rgba(255, 255, 255, 0.58);
+  color: rgba(255, 255, 255, 0.56);
 }
 
-.np-inline-quality {
+.am-quality-pill {
   font-size: 10px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
-  color: rgba(255, 255, 255, 0.78);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.82);
 }
 
-.np-transport {
+/* Apple Music 标志性裸图标 3 键播控 */
+.am-transport {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 2px 6px 14px;
+  padding: 8px 22px 24px;
 }
 
-.np-ctrl-sm {
-  width: 40px;
-  height: 40px;
+.am-trans-btn {
   border: none;
-  border-radius: 999px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.45);
+  color: rgba(255, 255, 255, 0.94);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-}
-
-.np-ctrl-sm.active {
-  color: #fff;
-}
-
-.np-ctrl-md {
-  width: 52px;
-  height: 52px;
-  border: none;
   border-radius: 999px;
-  background: transparent;
-  color: rgba(255, 255, 255, 0.92);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  transition: transform 0.12s ease, opacity 0.12s ease;
 }
 
-.np-ctrl-md:active,
-.np-ctrl-play:active {
-  transform: scale(0.92);
+.am-trans-btn.side {
+  width: 58px;
+  height: 58px;
 }
 
-.np-ctrl-play {
-  width: 66px;
-  height: 66px;
-  border: none;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.95);
-  color: #11131a;
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: transform 0.12s ease;
+.am-trans-btn.main {
+  width: 70px;
+  height: 70px;
 }
 
-.np-footer-tools {
+.am-trans-btn:active {
+  transform: scale(0.86);
+  opacity: 0.72;
+}
+
+/* 底部 3 图标工具栏 */
+.am-np-footer {
   display: flex;
   align-items: center;
   justify-content: space-around;
-  padding-top: 2px;
+  padding: 0 12px 4px;
 }
 
-.np-tool-btn {
-  width: 44px;
+.am-np-tool {
+  width: 46px;
   height: 36px;
   border: none;
   border-radius: 10px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.5);
+  color: rgba(255, 255, 255, 0.62);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: background 0.18s ease, color 0.18s ease;
 }
 
-.np-tool-btn.active {
-  color: #fff;
-  background: rgba(255, 255, 255, 0.14);
+.am-np-tool.active {
+  background: rgba(255, 255, 255, 0.88);
+  color: #1c1c1e;
 }
 
-/* 抽屉弹层 */
-.drawer-backdrop {
+/* ==================== 底部 Sheet 弹层 ==================== */
+.am-backdrop {
   position: fixed;
   inset: 0;
   z-index: 40;
-  background: rgba(0, 0, 0, 0.48);
+  background: rgba(0, 0, 0, 0.56);
 }
 
-.drawer-sheet {
+.am-sheet {
   position: fixed;
   left: 0;
   right: 0;
   bottom: 0;
   z-index: 41;
-  background: rgba(22, 25, 36, 0.98);
-  border-top-left-radius: 22px;
-  border-top-right-radius: 22px;
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
-  padding: 10px 18px 20px;
+  background: #1c1c1e;
+  border-top-left-radius: 18px;
+  border-top-right-radius: 18px;
+  padding: 10px 20px 20px;
 }
 
-.drawer-scroll {
-  max-height: 72%;
+.am-sheet.scrollable {
+  max-height: 74%;
   overflow-y: auto;
 }
 
-.drawer-handle {
-  width: 40px;
-  height: 4px;
+.am-sheet-handle {
+  width: 38px;
+  height: 5px;
   border-radius: 99px;
   background: rgba(255, 255, 255, 0.25);
-  margin: 0 auto 12px;
+  margin: 0 auto 14px;
 }
 
-.drawer-header-row {
+.am-sheet-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
-}
-
-.drawer-title {
-  margin: 0 0 12px;
-  font-size: 16px;
-  font-weight: 700;
-}
-
-.drawer-header-row .drawer-title {
-  margin: 0;
-}
-
-.text-action {
-  border: none;
-  background: transparent;
-  color: #ff7a7e;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.menu-row {
-  width: 100%;
-  text-align: left;
-  padding: 14px 4px;
-  border: none;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: transparent;
-  font-size: 14px;
-}
-
-.drawer-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
   margin-bottom: 10px;
 }
 
-.input-group {
-  display: flex;
-  gap: 8px;
+.am-sheet-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
 }
 
-.text-input {
-  flex: 1;
-  height: 40px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: #fff;
-  padding: 0 12px;
+.am-sheet-title.spaced {
+  margin-bottom: 14px;
+}
+
+.am-sheet-sub {
+  margin: 2px 0 0;
   font-size: 13px;
+  color: var(--am-label-2);
 }
 
-.lyric-textarea {
-  width: 100%;
-  height: 110px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: #fff;
-  padding: 10px 12px;
-  font-size: 12px;
-  margin: 6px 0 10px;
-  resize: none;
-}
-
-.pill-btn {
-  height: 38px;
-  padding: 0 14px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.1);
-  color: #fff;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.pill-btn.primary {
-  background: #ff5a5f;
-  border-color: #ff5a5f;
-}
-
-.full-btn {
-  width: 100%;
-}
-
-.setting-row {
+.am-queue-modes {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 11px 0;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-  font-size: 14px;
+  gap: 10px;
 }
 
-.setting-row:last-child {
-  border-bottom: none;
+.am-mode-pill {
+  width: 38px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: var(--am-surface-2);
+  color: var(--am-label-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.chip {
-  font-size: 11px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
-  color: rgba(255, 255, 255, 0.72);
+.am-mode-pill.active {
+  background: var(--am-red);
+  color: #ffffff;
 }
 
-.chip.on {
-  background: rgba(79, 209, 197, 0.28);
-  color: #a3f7ef;
+.am-more-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
 }
 
-.preset-row {
+.am-textarea {
+  width: 100%;
+  height: 112px;
+  border-radius: 10px;
+  border: none;
+  background: var(--am-surface-2);
+  color: #ffffff;
+  padding: 12px;
+  font-size: 13px;
+  margin-bottom: 12px;
+  resize: none;
+  outline: none;
+}
+
+.am-url-row {
   display: flex;
   gap: 8px;
-  margin: 10px 0;
-  flex-wrap: wrap;
 }
 
-.preset-btn {
+.am-url-input {
   flex: 1;
-  min-width: 50px;
-  height: 32px;
+  min-width: 0;
+  height: 42px;
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.08);
-  color: #fff;
-  font-size: 12px;
+  border: none;
+  background: var(--am-surface-2);
+  color: #ffffff;
+  padding: 0 12px;
+  font-size: 14px;
+  outline: none;
 }
 
-.preset-btn.active {
-  background: rgba(255, 90, 95, 0.35);
-  border-color: #ff5a5f;
-}
-
-.eq-grid {
+.am-eq-grid {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
   gap: 8px;
-  margin: 6px 0 12px;
+  margin: 12px 0;
 }
 
-.eq-item {
+.am-eq-cell {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--am-surface-2);
   border-radius: 10px;
-  padding: 6px 4px;
+  padding: 8px 4px;
 }
 
-.eq-slider {
-  width: 100%;
-  accent-color: #4fd1c5;
+.am-eq-val {
+  font-size: 11px;
+  color: var(--am-red);
+  font-variant-numeric: tabular-nums;
 }
 
-.eq-val {
+.am-eq-label {
   font-size: 10px;
-  color: #9ff7ee;
+  color: var(--am-label-2);
 }
 
-.eq-label {
-  font-size: 10px;
-  color: rgba(255, 255, 255, 0.65);
-}
-
-.param-block {
-  margin: 10px 0;
-}
-
-.param-label {
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.78);
-  margin-bottom: 4px;
-}
-
-.apple-slider {
-  width: 100%;
-  accent-color: #ff5a5f;
-}
-
-.toast-pill {
+.am-toast {
   position: fixed;
   left: 50%;
-  top: 68px;
+  top: 66px;
   transform: translateX(-50%);
   z-index: 60;
-  padding: 8px 16px;
+  padding: 9px 18px;
   border-radius: 999px;
-  background: rgba(28, 31, 44, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  font-size: 12px;
-  color: #fff;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  background: rgba(44, 44, 46, 0.94);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.48);
   max-width: 86vw;
   text-align: center;
 }
 
 .sheet-up-enter-active,
 .sheet-up-leave-active {
-  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease;
+  transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
 }
 
 .sheet-up-enter-from,
 .sheet-up-leave-to {
   transform: translateY(100%);
-  opacity: 0.7;
+  opacity: 0.72;
 }
 
 .fade-enter-active,

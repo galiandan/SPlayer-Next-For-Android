@@ -15,6 +15,7 @@ export type MobileIconName =
   | "lyrics"
   | "eq"
   | "chevron-down"
+  | "chevron-right"
   | "back"
   | "more"
   | "folder"
@@ -45,34 +46,61 @@ withDefaults(
     aria-hidden="true"
   >
     <template v-if="name === 'play'">
-      <path d="M7.5 5.2L19 12L7.5 18.8V5.2Z" fill="currentColor" />
+      <path
+        d="M6.8 5.2C6.8 4.4 7.7 3.9 8.4 4.3L19.1 11.1C19.8 11.5 19.8 12.5 19.1 12.9L8.4 19.7C7.7 20.1 6.8 19.6 6.8 18.8V5.2Z"
+        fill="currentColor"
+      />
     </template>
     <template v-else-if="name === 'pause'">
-      <rect x="6.5" y="5" width="4" height="14" rx="1.4" fill="currentColor" />
-      <rect x="13.5" y="5" width="4" height="14" rx="1.4" fill="currentColor" />
+      <rect x="6" y="4.5" width="4.4" height="15" rx="1.6" fill="currentColor" />
+      <rect x="13.6" y="4.5" width="4.4" height="15" rx="1.6" fill="currentColor" />
     </template>
     <template v-else-if="name === 'next'">
-      <path d="M5.5 6.2L14.5 12L5.5 17.8V6.2Z" fill="currentColor" />
-      <rect x="16.2" y="6" width="2.5" height="12" rx="1.1" fill="currentColor" />
+      <path
+        d="M3.6 7.4C3.6 6.6 4.5 6.1 5.1 6.5L11.7 11.1C12.2 11.5 12.2 12.5 11.7 12.9L5.1 17.5C4.5 17.9 3.6 17.4 3.6 16.6V7.4Z"
+        fill="currentColor"
+      />
+      <path
+        d="M12.3 7.4C12.3 6.6 13.2 6.1 13.8 6.5L20.4 11.1C20.9 11.5 20.9 12.5 20.4 12.9L13.8 17.5C13.2 17.9 12.3 17.4 12.3 16.6V7.4Z"
+        fill="currentColor"
+      />
     </template>
     <template v-else-if="name === 'prev'">
-      <path d="M18.5 6.2L9.5 12L18.5 17.8V6.2Z" fill="currentColor" />
-      <rect x="5.3" y="6" width="2.5" height="12" rx="1.1" fill="currentColor" />
+      <path
+        d="M20.4 7.4C20.4 6.6 19.5 6.1 18.9 6.5L12.3 11.1C11.8 11.5 11.8 12.5 12.3 12.9L18.9 17.5C19.5 17.9 20.4 17.4 20.4 16.6V7.4Z"
+        fill="currentColor"
+      />
+      <path
+        d="M11.7 7.4C11.7 6.6 10.8 6.1 10.2 6.5L3.6 11.1C3.1 11.5 3.1 12.5 3.6 12.9L10.2 17.5C10.8 17.9 11.7 17.4 11.7 16.6V7.4Z"
+        fill="currentColor"
+      />
     </template>
     <template v-else-if="name === 'shuffle'">
       <path
-        d="M16 4H20V8M4 20L20 4M20 16V20H16M15 15L20 20M4 4L9 9"
+        d="M17.5 4.5L20.5 7.5L17.5 10.5M17.5 13.5L20.5 16.5L17.5 19.5"
         stroke="currentColor"
-        stroke-width="1.8"
+        stroke-width="1.9"
         stroke-linecap="round"
         stroke-linejoin="round"
+      />
+      <path
+        d="M3.5 7.5H6.8C8.3 7.5 9.6 8.2 10.5 9.4L13.5 14.6C14.4 15.8 15.7 16.5 17.2 16.5H20"
+        stroke="currentColor"
+        stroke-width="1.9"
+        stroke-linecap="round"
+      />
+      <path
+        d="M3.5 16.5H6.8C8.3 16.5 9.6 15.8 10.5 14.6M13.5 9.4C14.4 8.2 15.7 7.5 17.2 7.5H20"
+        stroke="currentColor"
+        stroke-width="1.9"
+        stroke-linecap="round"
       />
     </template>
     <template v-else-if="name === 'repeat' || name === 'repeat-one'">
       <path
-        d="M17 2L21 6L17 10M3 11V10C3 7.79 4.79 6 7 6H21M7 22L3 18L7 14M21 13V14C21 16.21 19.21 18 17 18H3"
+        d="M17.5 3.5L20.5 6.5L17.5 9.5M4 11.5V10C4 8.07 5.57 6.5 7.5 6.5H20M6.5 20.5L3.5 17.5L6.5 14.5M20 12.5V14C20 15.93 18.43 17.5 16.5 17.5H4"
         stroke="currentColor"
-        stroke-width="1.8"
+        stroke-width="1.9"
         stroke-linecap="round"
         stroke-linejoin="round"
       />
@@ -89,149 +117,152 @@ withDefaults(
       </text>
     </template>
     <template v-else-if="name === 'queue'">
-      <path
-        d="M4 7H20M4 12H15M4 17H11M16 14V20M19 16L16 14M16 20A1.5 1.5 0 1 1 14.5 18.5"
-        stroke="currentColor"
-        stroke-width="1.8"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      />
+      <circle cx="5" cy="7" r="1.3" fill="currentColor" />
+      <path d="M9 7H20" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      <circle cx="5" cy="12" r="1.3" fill="currentColor" />
+      <path d="M9 12H20" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      <circle cx="5" cy="17" r="1.3" fill="currentColor" />
+      <path d="M9 17H20" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
     </template>
     <template v-else-if="name === 'lyrics'">
-      <rect
-        x="4"
-        y="4"
-        width="16"
-        height="16"
-        rx="4"
+      <!-- Apple Music 风格引号气泡歌词图标 -->
+      <path
+        d="M5.5 4H18.5C20.16 4 21.5 5.34 21.5 7V15C21.5 16.66 20.16 18 18.5 18H10.6L6.6 21.1C6.06 21.52 5.3 21.13 5.3 20.45V18H5.5C3.84 18 2.5 16.66 2.5 15V7C2.5 5.34 3.84 4 5.5 4Z"
         stroke="currentColor"
-        stroke-width="1.7"
+        stroke-width="1.85"
+        stroke-linejoin="round"
       />
       <path
-        d="M8 9H16M8 12.5H14M8 16H11.5"
+        d="M9.7 9.6C9.7 11.4 8.9 12.6 7.4 13.3M14.7 9.6C14.7 11.4 13.9 12.6 12.4 13.3"
         stroke="currentColor"
-        stroke-width="1.8"
+        stroke-width="1.9"
         stroke-linecap="round"
       />
+      <circle cx="9.1" cy="9.2" r="1.15" fill="currentColor" />
+      <circle cx="14.1" cy="9.2" r="1.15" fill="currentColor" />
     </template>
     <template v-else-if="name === 'eq'">
       <path
-        d="M5 10V14M9.5 6V18M14.5 9V15M19 7V17"
+        d="M5.5 10.5V13.5M10 6.5V17.5M14.5 9V15M19 7.5V16.5"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="2.1"
         stroke-linecap="round"
       />
     </template>
     <template v-else-if="name === 'chevron-down'">
       <path
-        d="M6 9L12 15L18 9"
+        d="M6.5 9.5L12 15L17.5 9.5"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="2.2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </template>
+    <template v-else-if="name === 'chevron-right'">
+      <path
+        d="M9.5 6.5L15 12L9.5 17.5"
+        stroke="currentColor"
+        stroke-width="2.2"
         stroke-linecap="round"
         stroke-linejoin="round"
       />
     </template>
     <template v-else-if="name === 'back'">
       <path
-        d="M15 6L9 12L15 18"
+        d="M15 5.5L8.5 12L15 18.5"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="2.2"
         stroke-linecap="round"
         stroke-linejoin="round"
       />
     </template>
     <template v-else-if="name === 'more'">
-      <circle cx="6" cy="12" r="1.6" fill="currentColor" />
-      <circle cx="12" cy="12" r="1.6" fill="currentColor" />
-      <circle cx="18" cy="12" r="1.6" fill="currentColor" />
+      <circle cx="6.2" cy="12" r="1.75" fill="currentColor" />
+      <circle cx="12" cy="12" r="1.75" fill="currentColor" />
+      <circle cx="17.8" cy="12" r="1.75" fill="currentColor" />
     </template>
     <template v-else-if="name === 'library'">
-      <path
-        d="M4 6V19C4 20.1 4.9 21 6 21H19M9 17V6L19 4V15"
-        stroke="currentColor"
-        stroke-width="1.8"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      />
-      <circle cx="7.5" cy="17" r="1.8" fill="currentColor" />
-      <circle cx="17.5" cy="15" r="1.8" fill="currentColor" />
+      <!-- Apple Music 风格叠层唱片库图标 -->
+      <path d="M6.5 3.5H17.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      <path d="M4.8 6.8H19.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      <rect x="3" y="10" width="18" height="11" rx="2.6" stroke="currentColor" stroke-width="1.85" />
+      <path d="M10.5 13.1V17.9L14.8 15.5L10.5 13.1Z" fill="currentColor" />
     </template>
     <template v-else-if="name === 'discover'">
-      <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" />
+      <!-- Apple Music 风格主页/现在就听圆标播放图标 -->
+      <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.9" />
       <path
-        d="M15.6 8.4L13.5 13.5L8.4 15.6L10.5 10.5L15.6 8.4Z"
-        stroke="currentColor"
-        stroke-width="1.6"
-        stroke-linejoin="round"
+        d="M10.2 8.7C10.2 8.2 10.8 7.9 11.2 8.15L16.3 11.45C16.7 11.7 16.7 12.3 16.3 12.55L11.2 15.85C10.8 16.1 10.2 15.8 10.2 15.3V8.7Z"
+        fill="currentColor"
       />
     </template>
     <template v-else-if="name === 'search'">
-      <circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.9" />
-      <path d="M16 16L20 20" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      <circle cx="10.8" cy="10.8" r="6.8" stroke="currentColor" stroke-width="2" />
+      <path d="M16 16L20.5 20.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
     </template>
     <template v-else-if="name === 'settings'">
       <path
-        d="M4 7H10M14 7H20M4 12H15M19 12H20M4 17H7M11 17H20"
+        d="M4 7H9M13.5 7H20M4 12H14.5M19 12H20M4 17H6.5M11 17H20"
         stroke="currentColor"
-        stroke-width="1.8"
+        stroke-width="1.9"
         stroke-linecap="round"
       />
-      <circle cx="12" cy="7" r="2" stroke="currentColor" stroke-width="1.8" />
-      <circle cx="17" cy="12" r="2" stroke="currentColor" stroke-width="1.8" />
-      <circle cx="9" cy="17" r="2" stroke="currentColor" stroke-width="1.8" />
+      <circle cx="11.2" cy="7" r="2.1" stroke="currentColor" stroke-width="1.9" />
+      <circle cx="16.8" cy="12" r="2.1" stroke="currentColor" stroke-width="1.9" />
+      <circle cx="8.8" cy="17" r="2.1" stroke="currentColor" stroke-width="1.9" />
     </template>
     <template v-else-if="name === 'folder'">
       <path
-        d="M3 7C3 5.9 3.9 5 5 5H9L11 7H19C20.1 7 21 7.9 21 9V17C21 18.1 20.1 19 19 19H5C3.9 19 3 18.1 3 17V7Z"
+        d="M3 7.2C3 6 3.9 5 5.1 5H9.2L11.3 7.2H18.9C20.1 7.2 21 8.1 21 9.3V17.2C21 18.4 20.1 19.3 18.9 19.3H5.1C3.9 19.3 3 18.4 3 17.2V7.2Z"
         stroke="currentColor"
-        stroke-width="1.7"
+        stroke-width="1.8"
         stroke-linejoin="round"
       />
     </template>
     <template v-else-if="name === 'disc'">
-      <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" />
-      <circle cx="12" cy="12" r="2.5" stroke="currentColor" stroke-width="1.7" />
+      <circle cx="12" cy="12" r="8.6" stroke="currentColor" stroke-width="1.8" />
+      <circle cx="12" cy="12" r="2.5" stroke="currentColor" stroke-width="1.8" />
     </template>
     <template v-else-if="name === 'user'">
-      <circle cx="12" cy="8.5" r="3.5" stroke="currentColor" stroke-width="1.8" />
+      <circle cx="12" cy="8.4" r="3.6" stroke="currentColor" stroke-width="1.8" />
       <path
-        d="M5 19.5C5.9 16.2 8.7 14.5 12 14.5C15.3 14.5 18.1 16.2 19 19.5"
+        d="M4.8 19.6C5.8 16.1 8.6 14.3 12 14.3C15.4 14.3 18.2 16.1 19.2 19.6"
         stroke="currentColor"
-        stroke-width="1.8"
+        stroke-width="1.85"
         stroke-linecap="round"
       />
     </template>
     <template v-else-if="name === 'music'">
       <path
-        d="M9 17V6L19 4V15"
+        d="M9.5 17V6.6L19.5 4.4V14.8"
         stroke="currentColor"
-        stroke-width="1.8"
+        stroke-width="1.85"
         stroke-linecap="round"
         stroke-linejoin="round"
       />
-      <circle cx="7" cy="17.5" r="2.2" fill="currentColor" />
-      <circle cx="17" cy="15.5" r="2.2" fill="currentColor" />
+      <circle cx="7.2" cy="17.5" r="2.3" fill="currentColor" />
+      <circle cx="17.2" cy="15.3" r="2.3" fill="currentColor" />
     </template>
     <template v-else-if="name === 'refresh'">
       <path
         d="M20 11A8 8 0 0 0 6.3 5.3L4 8M4 4V8H8M4 13A8 8 0 0 0 17.7 18.7L20 16M20 20V16H16"
         stroke="currentColor"
-        stroke-width="1.8"
+        stroke-width="1.9"
         stroke-linecap="round"
         stroke-linejoin="round"
       />
     </template>
     <template v-else-if="name === 'plus'">
-      <path d="M12 5V19M5 12H19" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      <path d="M12 5V19M5 12H19" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
     </template>
     <template v-else-if="name === 'close'">
-      <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      <path d="M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
     </template>
     <template v-else-if="name === 'trash'">
       <path
         d="M5 7H19M9 7V5H15V7M8 7L9 19H15L16 7"
         stroke="currentColor"
-        stroke-width="1.8"
+        stroke-width="1.85"
         stroke-linecap="round"
         stroke-linejoin="round"
       />
