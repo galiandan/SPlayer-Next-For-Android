@@ -16,7 +16,9 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Binder
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
+import android.provider.MediaStore
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -28,17 +30,85 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import top.imsyy.splayer.android.MainActivity
 import top.imsyy.splayer.android.R
 import top.imsyy.splayer.android.audio.NativeAudioEngine
 import top.imsyy.splayer.android.audio.PlayerSnapshot
 import top.imsyy.splayer.android.audio.TrackMetadata
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 
 /**
- * 托管 Rust 音频引擎的前台播放服务，负责 MediaSession、通知栏控制、音频焦点与耳机拔出暂停
+ * 播放队列项（支持本地文件路径与 NCM / QM / KG 在线曲目）
+ */
+data class QueueItem(
+    val id: String,
+    val source: String, // "local" | "ncm" | "qm" | "kg" | "url"
+    val title: String,
+    val artist: String = "",
+    val album: String = "",
+    val duration: Double = 0.0,
+    val path: String = "",
+    val coverUrl: String = "",
+    val coverFileName: String = "",
+    val codec: String = "",
+    val sampleRate: Int = 0,
+    val bitsPerSample: Int = 0,
+    val songId: String = "",
+    val songMid: String = "",
+    val songHash: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("source", source)
+        put("title", title)
+        put("artist", artist)
+        put("album", album)
+        put("duration", duration)
+        put("path", path)
+        put("coverUrl", coverUrl.ifBlank {
+            if (coverFileName.isNotBlank()) "https://splayer.local/covers/$coverFileName" else ""
+        })
+        put("coverFileName", coverFileName)
+        put("codec", codec)
+        put("sampleRate", sampleRate)
+        put("bitsPerSample", bitsPerSample)
+        put("songId", songId)
+        put("songMid", songMid)
+        put("songHash", songHash)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): QueueItem = QueueItem(
+            id = obj.optString("id").ifBlank { obj.optString("path").ifBlank { obj.optString("songId") } },
+            source = obj.optString("source", "local"),
+            title = obj.optString("title", "未知曲目"),
+            artist = obj.optString("artist", ""),
+            album = obj.optString("album", ""),
+            duration = obj.optDouble("duration", 0.0),
+            path = obj.optString("path", ""),
+            coverUrl = obj.optString("coverUrl", ""),
+            coverFileName = obj.optString("coverFileName", ""),
+            codec = obj.optString("codec", ""),
+            sampleRate = obj.optInt("sampleRate", 0),
+            bitsPerSample = obj.optInt("bitsPerSample", 0),
+            songId = obj.optString("songId", ""),
+            songMid = obj.optString("songMid", ""),
+            songHash = obj.optString("songHash", ""),
+        )
+    }
+}
+
+/**
+ * 托管 Rust 音频引擎的前台播放服务：
+ * 负责 MediaSession、通知栏上一曲/播放暂停/下一曲、音频焦点、耳机拔出暂停、播放队列与后台自动连播
  */
 class PlaybackService : Service() {
 
@@ -50,6 +120,7 @@ class PlaybackService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val engineHandle = AtomicLong(0L)
+    private val isAdvancing = AtomicBoolean(false)
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
@@ -58,11 +129,32 @@ class PlaybackService : Service() {
     private var currentMetadata: TrackMetadata? = null
 
     @Volatile
+    private var currentItem: QueueItem? = null
+
+    @Volatile
     private var userVolume: Float = 1.0f
 
     @Volatile
     private var fftEnabled: Boolean = false
     private var noisyReceiverRegistered = false
+
+    // 播放队列状态（由 service 权威持有，保障锁屏/后台自动切歌）
+    private val queueLock = Any()
+    private val queue = mutableListOf<QueueItem>()
+
+    @Volatile
+    private var currentIndex: Int = -1
+
+    @Volatile
+    private var repeatMode: String = "list" // "list" | "one" | "off"
+
+    @Volatile
+    private var shuffleMode: String = "off" // "off" | "on"
+
+    // 回调至 Activity/WebView
+    var onTrackChanged: ((TrackMetadata, QueueItem?) -> Unit)? = null
+    var onQueueChanged: ((JSONObject) -> Unit)? = null
+    var onError: ((String) -> Unit)? = null
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -112,6 +204,8 @@ class PlaybackService : Service() {
                 override fun onPause() = pause()
                 override fun onStop() = stopPlayback()
                 override fun onSeekTo(pos: Long) = seek(pos / 1000.0)
+                override fun onSkipToNext() = skipNext(fromAuto = false)
+                override fun onSkipToPrevious() = skipPrev()
             })
             isActive = true
         }
@@ -123,6 +217,42 @@ class PlaybackService : Service() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         noisyReceiverRegistered = true
+
+        startEndWatcher()
+    }
+
+    private fun startEndWatcher() {
+        scope.launch {
+            while (isActive) {
+                delay(1000L)
+                val handle = engineHandle.get()
+                if (handle == 0L || isAdvancing.get()) continue
+                val snap = getSnapshot()
+                if (snap.isFinished && snap.state == "playing") {
+                    if (isAdvancing.compareAndSet(false, true)) {
+                        try {
+                            handleTrackEnded()
+                        } finally {
+                            isAdvancing.set(false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleTrackEnded() {
+        if (repeatMode == "one") {
+            val item = currentItem
+            if (item != null) {
+                playQueueItemInternal(item)
+                return
+            }
+            seek(0.0)
+            play()
+            return
+        }
+        skipNext(fromAuto = true)
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -132,6 +262,8 @@ class PlaybackService : Service() {
             ACTION_TOGGLE -> {
                 if (getSnapshot().isPlaying) pause() else play()
             }
+            ACTION_PREV -> skipPrev()
+            ACTION_NEXT -> skipNext(fromAuto = false)
             ACTION_STOP -> stopPlayback()
         }
         return START_NOT_STICKY
@@ -153,6 +285,194 @@ class PlaybackService : Service() {
         super.onDestroy()
     }
 
+    fun setQueue(items: List<QueueItem>, startIndex: Int, autoPlay: Boolean = true) {
+        synchronized(queueLock) {
+            queue.clear()
+            queue.addAll(items)
+            currentIndex = if (items.isEmpty()) -1 else startIndex.coerceIn(0, items.lastIndex)
+        }
+        notifyQueueChanged()
+        val target = synchronized(queueLock) {
+            if (currentIndex in queue.indices) queue[currentIndex] else null
+        }
+        if (target != null && autoPlay) {
+            scope.launch { playQueueItemInternal(target) }
+        }
+    }
+
+    fun appendToQueue(item: QueueItem) {
+        synchronized(queueLock) {
+            queue.add(item)
+            if (currentIndex == -1) currentIndex = 0
+        }
+        notifyQueueChanged()
+    }
+
+    fun playIndex(index: Int) {
+        val target = synchronized(queueLock) {
+            if (index !in queue.indices) return
+            currentIndex = index
+            queue[index]
+        }
+        notifyQueueChanged()
+        scope.launch { playQueueItemInternal(target) }
+    }
+
+    fun removeQueueIndex(index: Int) {
+        synchronized(queueLock) {
+            if (index !in queue.indices) return
+            queue.removeAt(index)
+            when {
+                queue.isEmpty() -> currentIndex = -1
+                index < currentIndex -> currentIndex--
+                currentIndex >= queue.size -> currentIndex = queue.lastIndex
+                else -> Unit
+            }
+        }
+        notifyQueueChanged()
+    }
+
+    fun clearQueue() {
+        synchronized(queueLock) {
+            queue.clear()
+            currentIndex = -1
+        }
+        notifyQueueChanged()
+    }
+
+    fun setRepeatMode(mode: String) {
+        repeatMode = when (mode) {
+            "one", "off", "list" -> mode
+            else -> "list"
+        }
+        notifyQueueChanged()
+    }
+
+    fun setShuffleMode(mode: String) {
+        shuffleMode = if (mode == "on") "on" else "off"
+        notifyQueueChanged()
+    }
+
+    fun getQueueJson(): JSONObject {
+        val arr = JSONArray()
+        val idx: Int
+        synchronized(queueLock) {
+            idx = currentIndex
+            for (item in queue) arr.put(item.toJson())
+        }
+        return JSONObject().apply {
+            put("items", arr)
+            put("currentIndex", idx)
+            put("repeatMode", repeatMode)
+            put("shuffleMode", shuffleMode)
+        }
+    }
+
+    private fun notifyQueueChanged() {
+        onQueueChanged?.invoke(getQueueJson())
+    }
+
+    fun skipNext(fromAuto: Boolean = false) {
+        val target: QueueItem? = synchronized(queueLock) {
+            if (queue.isEmpty()) return@synchronized null
+            val nextIdx = if (shuffleMode == "on" && queue.size > 1) {
+                var candidate = Random.nextInt(queue.size)
+                if (candidate == currentIndex) candidate = (candidate + 1) % queue.size
+                candidate
+            } else {
+                val raw = currentIndex + 1
+                if (raw >= queue.size) {
+                    if (fromAuto && repeatMode == "off") return@synchronized null
+                    0
+                } else {
+                    raw
+                }
+            }
+            currentIndex = nextIdx
+            queue[nextIdx]
+        }
+        if (target == null) {
+            pause()
+            return
+        }
+        notifyQueueChanged()
+        scope.launch { playQueueItemInternal(target) }
+    }
+
+    fun skipPrev() {
+        val snap = getSnapshot()
+        if (snap.position > 5.0) {
+            seek(0.0)
+            return
+        }
+        val target: QueueItem? = synchronized(queueLock) {
+            if (queue.isEmpty()) return@synchronized null
+            val prevIdx = if (currentIndex <= 0) queue.lastIndex else currentIndex - 1
+            currentIndex = prevIdx
+            queue[prevIdx]
+        }
+        if (target != null) {
+            notifyQueueChanged()
+            scope.launch { playQueueItemInternal(target) }
+        }
+    }
+
+    private fun playQueueItemInternal(item: QueueItem) {
+        val handle = engineHandle.get()
+        if (handle == 0L) {
+            val detail = NativeAudioEngine.loadError?.let { ": $it" } ?: ""
+            onError?.invoke("Rust 音频引擎初始化失败$detail")
+            return
+        }
+        currentItem = item
+        val resolvedSource = when (item.source.lowercase()) {
+            "local", "url" -> item.path
+            "ncm", "qm", "kg" -> {
+                if (item.path.startsWith("http")) {
+                    item.path
+                } else {
+                    PlatformHttp.resolveOnlinePlayUrl(
+                        item.source,
+                        item.songId,
+                        item.songMid,
+                        item.songHash
+                    ) ?: ""
+                }
+            }
+            else -> item.path
+        }
+
+        if (resolvedSource.isBlank()) {
+            val msg = "无法获取「${item.title}」的播放链接（可能为 VIP 或无版权）"
+            onError?.invoke(msg)
+            onTrackChanged?.invoke(TrackMetadata(ok = false, error = msg), item)
+            return
+        }
+
+        requestAudioFocus()
+        val raw = NativeAudioEngine.nativeLoad(handle, resolvedSource, true)
+        val parsed = TrackMetadata.fromJson(raw)
+        if (!parsed.ok) {
+            onError?.invoke(parsed.error ?: "加载失败")
+            onTrackChanged?.invoke(parsed, item)
+            return
+        }
+
+        // 用队列项信息兜底在线流缺失的标签/封面
+        val merged = parsed.copy(
+            title = if (parsed.title.isBlank() || parsed.title == "未知曲目") item.title else parsed.title,
+            artist = if (parsed.artist.isBlank() || parsed.artist == "未知歌手") item.artist else parsed.artist,
+            album = parsed.album.ifBlank { item.album },
+            coverFileName = parsed.coverFileName ?: item.coverFileName.takeIf { it.isNotBlank() },
+            duration = if (parsed.duration > 0.0) parsed.duration else item.duration,
+        )
+        currentMetadata = merged
+        updateMediaSessionMetadata(merged)
+        updatePlaybackState()
+        promoteForeground(buildNotification(merged, true))
+        onTrackChanged?.invoke(merged, item)
+    }
+
     fun load(source: String, autoPlay: Boolean = true, onResult: (TrackMetadata) -> Unit) {
         val handle = engineHandle.get()
         if (handle == 0L) {
@@ -169,6 +489,7 @@ class PlaybackService : Service() {
                 updateMediaSessionMetadata(meta)
                 updatePlaybackState()
                 promoteForeground(buildNotification(meta, autoPlay))
+                onTrackChanged?.invoke(meta, currentItem)
             }
             onResult(meta)
         }
@@ -280,11 +601,68 @@ class PlaybackService : Service() {
     }
 
     fun getCurrentMetadata(): TrackMetadata? = currentMetadata
+    fun getCurrentItem(): QueueItem? = currentItem
 
     fun getFft(): FloatArray? {
         val handle = engineHandle.get()
         if (handle == 0L) return null
         return NativeAudioEngine.nativeGetFft(handle)
+    }
+
+    /**
+     * 收集设备常见音频目录及 MediaStore 音频所在父目录，调用 Rust scanner.rs 批量扫描
+     */
+    fun scanLocalMusic(onDone: (String) -> Unit) {
+        scope.launch {
+            val dirs = linkedSetOf<String>()
+            val extRoot = Environment.getExternalStorageDirectory()
+            listOf("Music", "Download", "Downloads", "Audiobooks", "Netease", "QQMusic", "KuGou").forEach { sub ->
+                val f = File(extRoot, sub)
+                if (f.exists() && f.isDirectory) dirs.add(f.absolutePath)
+            }
+            // 通过 MediaStore 补充用户自定义音乐目录
+            try {
+                val projection = arrayOf(MediaStore.Audio.Media.DATA)
+                val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+                contentResolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                    if (dataCol >= 0) {
+                        while (cursor.moveToNext()) {
+                            val filePath = cursor.getString(dataCol) ?: continue
+                            val parent = File(filePath).parentFile ?: continue
+                            if (parent.isDirectory) dirs.add(parent.absolutePath)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // 权限未授予或查询异常时继续扫描默认目录
+            }
+
+            // 合并已被包含的子目录，避免 scanner 重复遍历
+            val sortedDirs = dirs.sortedBy { it.length }
+            val uniqueRoots = mutableListOf<String>()
+            for (d in sortedDirs) {
+                if (uniqueRoots.none { d == it || d.startsWith("$it/") }) {
+                    uniqueRoots.add(d)
+                }
+            }
+
+            val dirsJson = JSONArray(uniqueRoots).toString()
+            val coverDir = File(cacheDir, "covers").apply { mkdirs() }.absolutePath
+            val result = if (NativeAudioEngine.isLoaded && uniqueRoots.isNotEmpty()) {
+                NativeAudioEngine.nativeScanDirectories(dirsJson, coverDir)
+                    ?: JSONObject().put("ok", true).put("tracks", JSONArray()).toString()
+            } else {
+                JSONObject().put("ok", true).put("tracks", JSONArray()).toString()
+            }
+            onDone(result)
+        }
     }
 
     private fun promoteForeground(notification: Notification) {
@@ -345,7 +723,9 @@ class PlaybackService : Service() {
                     PlaybackStateCompat.ACTION_PAUSE or
                     PlaybackStateCompat.ACTION_PLAY_PAUSE or
                     PlaybackStateCompat.ACTION_STOP or
-                    PlaybackStateCompat.ACTION_SEEK_TO
+                    PlaybackStateCompat.ACTION_SEEK_TO or
+                    PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                    PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
             )
             .setState(state, (snap.position * 1000).toLong(), snap.speed)
             .build()
@@ -371,16 +751,22 @@ class PlaybackService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val toggleIntent = PendingIntent.getService(
+        val prevIntent = PendingIntent.getService(
             this,
             1,
+            Intent(this, PlaybackService::class.java).setAction(ACTION_PREV),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val toggleIntent = PendingIntent.getService(
+            this,
+            2,
             Intent(this, PlaybackService::class.java).setAction(ACTION_TOGGLE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopIntent = PendingIntent.getService(
+        val nextIntent = PendingIntent.getService(
             this,
-            2,
-            Intent(this, PlaybackService::class.java).setAction(ACTION_STOP),
+            3,
+            Intent(this, PlaybackService::class.java).setAction(ACTION_NEXT),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
@@ -391,20 +777,17 @@ class PlaybackService : Service() {
             .setContentIntent(openIntent)
             .setOngoing(isPlaying)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(android.R.drawable.ic_media_previous, "上一曲", prevIntent)
             .addAction(
                 if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
                 if (isPlaying) "暂停" else "播放",
                 toggleIntent
             )
-            .addAction(
-                android.R.drawable.ic_menu_close_clear_cancel,
-                "停止",
-                stopIntent
-            )
+            .addAction(android.R.drawable.ic_media_next, "下一曲", nextIntent)
             .setStyle(
                 MediaStyle()
                     .setMediaSession(mediaSession.sessionToken)
-                    .setShowActionsInCompactView(0, 1)
+                    .setShowActionsInCompactView(0, 1, 2)
             )
 
         meta.coverPath?.let { path ->
@@ -420,7 +803,9 @@ class PlaybackService : Service() {
     companion object {
         const val CHANNEL_ID = "splayer_playback"
         const val NOTIFICATION_ID = 1001
+        const val ACTION_PREV = "top.imsyy.splayer.android.PREV"
         const val ACTION_TOGGLE = "top.imsyy.splayer.android.TOGGLE"
+        const val ACTION_NEXT = "top.imsyy.splayer.android.NEXT"
         const val ACTION_STOP = "top.imsyy.splayer.android.STOP"
     }
 }

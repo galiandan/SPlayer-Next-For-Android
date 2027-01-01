@@ -2,6 +2,7 @@
 
 use std::ffi::{c_char, c_int, CString};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 
 use ffmpeg_audio::HttpCancelHandle;
@@ -18,6 +19,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::output::playback::PlaybackHandle;
 use crate::player::{InnerPlayer, LoadedPlayback, PlayerEvent, PlayerState, SeekTake};
+use crate::scanner::{scan_directories, ScanEvent};
 use crate::{decoder, output};
 
 static ANDROID_CTX_INIT: Once = Once::new();
@@ -87,6 +89,7 @@ fn init_android_logger() {
 /// 持有 Arc<InnerPlayer> 并在 JNI 调用期间安全递增引用计数，防止与 nativeDestroy 并发引发 UAF
 struct AndroidPlayer {
     inner: Arc<Mutex<InnerPlayer>>,
+    ended: Arc<AtomicBool>,
 }
 
 /// 以不转移所有权的方式从原始指针借用 Arc<AndroidPlayer>
@@ -386,10 +389,15 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
     init_android_logger();
     match InnerPlayer::new() {
         Ok(mut inner) => {
+            let ended = Arc::new(AtomicBool::new(false));
+            let ended_cb = Arc::clone(&ended);
             // 注册轻量事件回调，确保播放结束定时器正常启动并在 EOF 时自动暂停 AAudio 流
-            inner.set_event_callback(Arc::new(|event, _generation| match event {
+            inner.set_event_callback(Arc::new(move |event, _generation| match event {
                 PlayerEvent::Position { .. } | PlayerEvent::FftData { .. } => {}
-                PlayerEvent::Ended => info!("曲目播放结束"),
+                PlayerEvent::Ended => {
+                    ended_cb.store(true, Ordering::Release);
+                    info!("曲目播放结束");
+                }
                 PlayerEvent::SourceError { reason, position } => {
                     warn!(position, %reason, "播放期间输入异常")
                 }
@@ -402,6 +410,7 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
             inner.set_fft_enabled(false);
             let player = Arc::new(AndroidPlayer {
                 inner: Arc::new(Mutex::new(inner)),
+                ended,
             });
             info!("AndroidPlayer 已创建");
             Arc::into_raw(player) as jlong
@@ -441,6 +450,7 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
             let Some(player) = (unsafe { retain_handle(handle) }) else {
                 return env.new_string(json!({ "ok": false, "error": "invalid handle" }).to_string());
             };
+            player.ended.store(false, Ordering::Release);
             let source_str = String::from(source.mutf8_chars(env)?);
             let payload =
                 match load_source_blocking(&player.inner, &source_str, auto_play == JNI_TRUE, None) {
@@ -462,6 +472,7 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
     let Some(player) = (unsafe { retain_handle(handle) }) else {
         return JNI_FALSE;
     };
+    player.ended.store(false, Ordering::Release);
     let (revival_source, position) = {
         let mut inner = player.inner.lock();
         let pos = inner.position();
@@ -518,6 +529,7 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
     let Some(player) = (unsafe { retain_handle(handle) }) else {
         return JNI_FALSE;
     };
+    player.ended.store(false, Ordering::Release);
     let take = player.inner.lock().take_for_async_seek();
     let Some(SeekTake {
         old_threads,
@@ -654,12 +666,13 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
                 );
             };
             let inner = player.inner.lock();
+            let is_finished = inner.is_finished() || player.ended.load(Ordering::Acquire);
             let payload = json!({
                 "state": state_to_str(inner.state()),
                 "position": inner.position(),
                 "duration": inner.duration(),
                 "volume": inner.volume(),
-                "isFinished": inner.is_finished(),
+                "isFinished": is_finished,
                 "speed": inner.speed(),
                 "pitch": inner.pitch(),
                 "equalizerEnabled": inner.equalizer_enabled(),
@@ -791,6 +804,76 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
             let array = env.new_float_array(merged.len())?;
             array.set_region(env, 0, &merged)?;
             Ok(array)
+        })
+        .resolve::<LogErrorAndDefault>()
+}
+
+/// 复用 Rust `scanner.rs` 批量扫描本地音频目录并提取元信息与封面缩略图
+#[no_mangle]
+pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeScanDirectories<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    dirs_json: JString<'local>,
+    cover_cache_dir: JString<'local>,
+) -> JString<'local> {
+    init_android_logger();
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let dirs_str = String::from(dirs_json.mutf8_chars(env)?);
+            let cover_dir_str = String::from(cover_cache_dir.mutf8_chars(env)?);
+            let dirs: Vec<String> = serde_json::from_str(&dirs_str).unwrap_or_default();
+            let cover_opt = (!cover_dir_str.is_empty()).then_some(cover_dir_str.as_str());
+            let cancel = AtomicBool::new(false);
+            let tracks = std::cell::RefCell::new(Vec::<serde_json::Value>::new());
+
+            scan_directories(&dirs, cover_opt, None, &cancel, &|event| {
+                if let ScanEvent::Progress {
+                    tracks: batch, ..
+                } = event
+                {
+                    let mut out = tracks.borrow_mut();
+                    for t in batch {
+                        let cover_file_name = t
+                            .cover
+                            .as_deref()
+                            .and_then(|p| std::path::Path::new(p).file_name())
+                            .and_then(|n| n.to_str());
+                        let folder = std::path::Path::new(&t.path)
+                            .parent()
+                            .and_then(|p| p.to_str())
+                            .unwrap_or("");
+                        let file_name = std::path::Path::new(&t.path)
+                            .file_stem()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        out.push(json!({
+                            "path": t.path,
+                            "folder": folder,
+                            "title": t.title.unwrap_or_else(|| file_name.to_string()),
+                            "artist": t.artist.unwrap_or_else(|| "未知歌手".to_string()),
+                            "album": t.album.unwrap_or_else(|| "未知专辑".to_string()),
+                            "track": t.track.unwrap_or(0),
+                            "duration": t.duration,
+                            "codec": t.codec,
+                            "sampleRate": t.sample_rate,
+                            "bitRate": t.bit_rate,
+                            "channels": t.channels,
+                            "bitsPerSample": t.bits_per_sample,
+                            "coverFileName": cover_file_name,
+                            "fileSize": t.file_size,
+                            "mtime": t.mtime,
+                        }));
+                    }
+                }
+            });
+
+            let payload = json!({
+                "ok": true,
+                "tracks": tracks.into_inner(),
+            });
+            env.new_string(payload.to_string())
         })
         .resolve::<LogErrorAndDefault>()
 }

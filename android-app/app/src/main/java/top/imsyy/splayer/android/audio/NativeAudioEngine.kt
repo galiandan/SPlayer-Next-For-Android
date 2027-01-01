@@ -45,6 +45,7 @@ object NativeAudioEngine {
     external fun nativeSetNormalizationEnabled(handle: Long, enabled: Boolean)
     external fun nativeSetFftEnabled(handle: Long, enabled: Boolean)
     external fun nativeGetFft(handle: Long): FloatArray?
+    external fun nativeScanDirectories(dirsJson: String, coverCacheDir: String): String?
 }
 
 data class TrackMetadata(

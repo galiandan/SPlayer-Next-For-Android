@@ -7,6 +7,25 @@ export interface NativeExternalLyric {
   content: string;
 }
 
+export interface MobileQueueItem {
+  id: string;
+  source: "local" | "ncm" | "qm" | "kg" | "url";
+  title: string;
+  artist: string;
+  album: string;
+  duration: number;
+  path: string;
+  coverUrl: string;
+  coverFileName?: string;
+  codec?: string;
+  sampleRate?: number;
+  bitsPerSample?: number;
+  folder?: string;
+  songId?: string;
+  songMid?: string;
+  songHash?: string;
+}
+
 export interface NativeTrackMeta {
   ok: boolean;
   title?: string;
@@ -19,10 +38,12 @@ export interface NativeTrackMeta {
   bitrate?: number;
   codec?: string;
   coverUrl?: string;
+  source?: string;
   outputSampleRate?: number;
   outputChannels?: number;
   embeddedLyric?: string | null;
   externalLyrics?: NativeExternalLyric[];
+  queueItem?: MobileQueueItem;
   error?: string;
 }
 
@@ -40,8 +61,53 @@ export interface NativePlaybackState {
   fft?: number[];
 }
 
+export interface NativeQueueState {
+  items: MobileQueueItem[];
+  currentIndex: number;
+  repeatMode: "list" | "one" | "off";
+  shuffleMode: "off" | "on";
+}
+
+export interface NativeScannedTrack {
+  path: string;
+  folder: string;
+  title: string;
+  artist: string;
+  album: string;
+  track: number;
+  duration: number;
+  codec: string;
+  sampleRate: number;
+  bitRate: number;
+  channels: number;
+  bitsPerSample: number;
+  coverFileName?: string;
+  fileSize: number;
+  mtime: number;
+}
+
+export interface NativeHttpResult {
+  ok: boolean;
+  status: number;
+  body?: string;
+  finalUrl?: string;
+  error?: string;
+}
+
 export interface SPlayerAndroidBridge {
   getInitialState(): string;
+  hasAudioPermission(): boolean;
+  requestAudioPermission(): void;
+  scanLocalMusic(): void;
+  setQueue(itemsJson: string, startIndex: number, autoPlay: boolean): void;
+  appendQueueItem(itemJson: string): void;
+  playQueueIndex(index: number): void;
+  removeQueueIndex(index: number): void;
+  clearQueue(): void;
+  setRepeatMode(mode: string): void;
+  setShuffleMode(mode: string): void;
+  next(): void;
+  prev(): void;
   play(): void;
   pause(): void;
   stop(): void;
@@ -56,6 +122,15 @@ export interface SPlayerAndroidBridge {
   setPitch(semitones: number): void;
   setNormalizationEnabled(enabled: boolean): void;
   setFftEnabled(enabled: boolean): void;
+  httpRequestAsync(
+    reqId: string,
+    url: string,
+    method: string,
+    headersJson: string,
+    body: string,
+  ): void;
+  decryptQrc(hexStr: string): string;
+  decryptKrc(base64Str: string): string;
 }
 
 declare global {
@@ -63,9 +138,14 @@ declare global {
     SPlayerAndroid?: SPlayerAndroidBridge;
     __SPLAYER_SAFE_AREA__?: (topPx: number, bottomPx: number) => void;
     __SPLAYER_TRACK__?: (payload: NativeTrackMeta) => void;
+    __SPLAYER_QUEUE__?: (payload: NativeQueueState) => void;
+    __SPLAYER_LIBRARY__?: (payload: { ok: boolean; tracks?: NativeScannedTrack[] }) => void;
+    __SPLAYER_PERMISSION__?: (granted: boolean) => void;
     __SPLAYER_LYRIC__?: (content: string, fileName: string) => void;
     __SPLAYER_ERROR__?: (message: string) => void;
     __SPLAYER_STATE__?: (payload: NativePlaybackState) => void;
+    __SPLAYER_HTTP_RESULT__?: (reqId: string, payload: NativeHttpResult) => void;
+    __SPLAYER_BACK__?: () => boolean;
   }
 }
 
@@ -73,6 +153,64 @@ const noopUnsub = () => () => {};
 
 /** 获取 Android 原生桥接对象 */
 export const getAndroidBridge = (): SPlayerAndroidBridge | null => window.SPlayerAndroid ?? null;
+
+let httpReqCounter = 0;
+const pendingHttp = new Map<string, (res: NativeHttpResult) => void>();
+
+/** 确保全局 HTTP 回调只注册一次 */
+const ensureHttpDispatcher = (): void => {
+  window.__SPLAYER_HTTP_RESULT__ = (reqId: string, payload: NativeHttpResult) => {
+    const resolve = pendingHttp.get(reqId);
+    if (resolve) {
+      pendingHttp.delete(reqId);
+      resolve(payload);
+    }
+  };
+};
+
+/**
+ * 通过 Android 原生 HTTP 发起请求，绕过 WebView CORS
+ */
+export const nativeHttp = (
+  url: string,
+  options: { method?: "GET" | "POST"; headers?: Record<string, string>; body?: string } = {},
+): Promise<NativeHttpResult> => {
+  const bridge = getAndroidBridge();
+  if (!bridge) {
+    return fetch(url, {
+      method: options.method ?? "GET",
+      headers: options.headers,
+      body: options.body,
+    })
+      .then(async (res) => ({
+        ok: res.ok,
+        status: res.status,
+        body: await res.text(),
+      }))
+      .catch((err) => ({ ok: false, status: 0, error: String(err) }));
+  }
+
+  ensureHttpDispatcher();
+  const reqId = `req_${Date.now()}_${++httpReqCounter}`;
+  return new Promise<NativeHttpResult>((resolve) => {
+    const timer = setTimeout(() => {
+      if (pendingHttp.delete(reqId)) {
+        resolve({ ok: false, status: 0, error: "请求超时" });
+      }
+    }, 12000);
+    pendingHttp.set(reqId, (res) => {
+      clearTimeout(timer);
+      resolve(res);
+    });
+    bridge.httpRequestAsync(
+      reqId,
+      url,
+      options.method ?? "GET",
+      options.headers ? JSON.stringify(options.headers) : "",
+      options.body ?? "",
+    );
+  });
+};
 
 /**
  * 安装最小 window.api 兼容层，使原版 Pinia stores 与 AMLL 组件无需修改即可在 Android WebView 中运行

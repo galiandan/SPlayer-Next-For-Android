@@ -1,0 +1,244 @@
+package top.imsyy.splayer.android.service
+
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.UUID
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * 原生 HTTP 请求与在线音乐平台（NCM / QM / KG）直链解析、逐字歌词（QRC / KRC）解密工具
+ */
+object PlatformHttp {
+    private const val WEB_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+    private val QRC_KEY = "!@#)(*\$%123ZXC!@!@#)(NHL".toByteArray(Charsets.UTF_8)
+    private val KRC_KEY = byteArrayOf(
+        0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
+        0x51, 0x36, 0x31, 0x2d, 0xce.toByte(), 0xd2.toByte(), 0x6e, 0x69
+    )
+
+    /** 通用 HTTP 请求（绕过 WebView CORS，支持自定义请求头） */
+    fun request(
+        urlStr: String,
+        method: String = "GET",
+        headersJson: String? = null,
+        body: String? = null,
+        timeoutMs: Int = 10000
+    ): JSONObject {
+        val result = JSONObject()
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL(urlStr)
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = method.uppercase()
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", WEB_UA)
+                if (!headersJson.isNullOrBlank()) {
+                    val headers = JSONObject(headersJson)
+                    val keys = headers.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        setRequestProperty(k, headers.optString(k))
+                    }
+                }
+                if (method.equals("POST", ignoreCase = true) && body != null) {
+                    doOutput = true
+                    if (getRequestProperty("Content-Type") == null) {
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    }
+                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            result.put("ok", code in 200..299)
+            result.put("status", code)
+            result.put("body", text)
+            result.put("finalUrl", conn.url.toString())
+            result
+        } catch (e: Exception) {
+            result.put("ok", false)
+            result.put("status", 0)
+            result.put("error", e.message ?: e.javaClass.simpleName)
+            result
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * 解密 QQ 音乐 QRC/LRC 密文（hex → TripleDES ECB → zlib inflate）
+     */
+    fun decryptQrc(hexStr: String): String {
+        if (hexStr.isBlank()) return ""
+        return try {
+            val clean = hexStr.trim()
+            val encrypted = ByteArray(clean.length / 2) { i ->
+                clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            val cipher = Cipher.getInstance("DESede/ECB/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(QRC_KEY, "DESede"))
+            val decrypted = cipher.doFinal(encrypted)
+            inflateBytes(decrypted)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /**
+     * 解密酷狗 KRC 密文（base64 → 去头 4 字节 → 16 字节循环 XOR → zlib inflate）
+     */
+    fun decryptKrc(base64Str: String): String {
+        if (base64Str.isBlank()) return ""
+        return try {
+            val raw = Base64.decode(base64Str.trim(), Base64.DEFAULT)
+            if (raw.size <= 4) return ""
+            val payload = ByteArray(raw.size - 4) { i ->
+                (raw[i + 4].toInt() xor KRC_KEY[i % 16].toInt()).toByte()
+            }
+            inflateBytes(payload)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun inflateBytes(data: ByteArray): String {
+        // 先尝试标准 zlib，再尝试 raw deflate
+        for (nowrap in listOf(false, true)) {
+            try {
+                val inflater = Inflater(nowrap)
+                val out = ByteArrayOutputStream()
+                InflaterInputStream(data.inputStream(), inflater).use { input ->
+                    val buf = ByteArray(4096)
+                    var read: Int
+                    while (input.read(buf).also { read = it } != -1) {
+                        out.write(buf, 0, read)
+                    }
+                }
+                inflater.end()
+                val text = out.toString("UTF-8")
+                if (text.isNotBlank()) return text
+            } catch (_: Exception) {
+                // 尝试下一种模式
+            }
+        }
+        val plain = String(data, Charsets.UTF_8)
+        return if (plain.contains("[") || plain.contains("<")) plain else ""
+    }
+
+    /**
+     * 后台直接解析在线平台播放直链（保证息屏自动切歌时无需唤醒 WebView）
+     */
+    fun resolveOnlinePlayUrl(platform: String, id: String, mid: String = "", hash: String = ""): String? {
+        return when (platform.lowercase()) {
+            "ncm" -> "https://music.163.com/song/media/outer/url?id=${id.trim()}.mp3"
+            "qm" -> resolveQmPlayUrl(mid.ifBlank { id })
+            "kg" -> resolveKgPlayUrl(hash.ifBlank { id })
+            else -> null
+        }
+    }
+
+    private fun resolveQmPlayUrl(songMid: String): String? {
+        if (songMid.isBlank()) return null
+        val guid = UUID.randomUUID().toString().replace("-", "")
+        val filenames = JSONArray().apply {
+            put("M800${songMid}${songMid}.mp3")
+            put("M500${songMid}${songMid}.mp3")
+            put("C400${songMid}${songMid}.m4a")
+        }
+        val mids = JSONArray().apply {
+            repeat(3) { put(songMid) }
+        }
+        val types = JSONArray().apply {
+            repeat(3) { put(0) }
+        }
+        val payload = JSONObject().apply {
+            put("comm", JSONObject().apply {
+                put("uin", "")
+                put("format", "json")
+                put("ct", 24)
+                put("cv", 4747474)
+                put("platform", "yqq.json")
+                put("inCharset", "utf-8")
+                put("outCharset", "utf-8")
+                put("needNewCode", 1)
+            })
+            put("req_0", JSONObject().apply {
+                put("module", "music.vkey.GetVkey")
+                put("method", "UrlGetVkey")
+                put("param", JSONObject().apply {
+                    put("guid", guid)
+                    put("songmid", mids)
+                    put("filename", filenames)
+                    put("songtype", types)
+                    put("uin", "")
+                    put("ctx", 0)
+                })
+            })
+        }
+        val headers = JSONObject().apply {
+            put("Content-Type", "application/json")
+            put("Referer", "https://y.qq.com/")
+            put("Origin", "https://y.qq.com")
+        }.toString()
+        val resp = request("https://u.y.qq.com/cgi-bin/musicu.fcg", "POST", headers, payload.toString())
+        if (!resp.optBoolean("ok")) return null
+        return try {
+            val json = JSONObject(resp.optString("body"))
+            val data = json.optJSONObject("req_0")?.optJSONObject("data") ?: return null
+            val sipArr = data.optJSONArray("sip")
+            var sip = "https://isure.stream.qqmusic.qq.com/"
+            if (sipArr != null) {
+                for (i in 0 until sipArr.length()) {
+                    val s = sipArr.optString(i)
+                    if (s.startsWith("http")) {
+                        sip = s
+                        break
+                    }
+                }
+            }
+            val infos = data.optJSONArray("midurlinfo") ?: return null
+            for (i in 0 until infos.length()) {
+                val purl = infos.optJSONObject(i)?.optString("purl") ?: ""
+                if (purl.isNotBlank()) {
+                    return if (purl.startsWith("http")) purl else "$sip$purl"
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveKgPlayUrl(hash: String): String? {
+        if (hash.isBlank()) return null
+        val url = "https://www.kugou.com/yy/index.php?r=play/getdata&hash=${URLEncoder.encode(hash, "UTF-8")}"
+        val mid = UUID.randomUUID().toString().replace("-", "")
+        val headers = JSONObject().apply {
+            put("Referer", "https://www.kugou.com/")
+            put("Cookie", "kg_mid=$mid")
+        }.toString()
+        val resp = request(url, "GET", headers)
+        if (!resp.optBoolean("ok")) return null
+        return try {
+            val json = JSONObject(resp.optString("body"))
+            val data = json.optJSONObject("data") ?: return null
+            val playUrl = data.optString("play_url").ifBlank { data.optString("play_backup_url") }
+            playUrl.takeIf { it.startsWith("http") }
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

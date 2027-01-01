@@ -25,6 +25,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -34,15 +35,18 @@ import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import top.imsyy.splayer.android.audio.TrackMetadata
+import top.imsyy.splayer.android.service.PlatformHttp
 import top.imsyy.splayer.android.service.PlaybackService
+import top.imsyy.splayer.android.service.QueueItem
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
- * 托管原版 Vue 3 + AMLL 逐字歌词界面的全屏 WebView 容器，通过 JS Bridge 连接后台 Rust 音频引擎
+ * 托管 Vue 3 移动曲库 + 在线平台 + AMLL 逐字歌词界面的全屏 WebView 容器
  */
 class MainActivity : AppCompatActivity() {
 
@@ -56,12 +60,19 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val httpExecutor = Executors.newFixedThreadPool(4)
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as PlaybackService.LocalBinder
-            playbackService = binder.getService()
+            val svc = binder.getService()
+            playbackService = svc
             serviceBound = true
+            svc.onTrackChanged = { meta, item -> pushTrack(meta, item) }
+            svc.onQueueChanged = { queueJson ->
+                evalJs("window.__SPLAYER_QUEUE__ && window.__SPLAYER_QUEUE__($queueJson);")
+            }
+            svc.onError = { message -> pushError(message) }
             pushCurrentTrackAndState()
             if (isUiVisible) {
                 startPolling()
@@ -69,6 +80,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            playbackService?.onTrackChanged = null
+            playbackService?.onQueueChanged = null
+            playbackService?.onError = null
             serviceBound = false
             playbackService = null
         }
@@ -79,7 +93,14 @@ class MainActivity : AppCompatActivity() {
             uri ?: return@registerForActivityResult
             val localFile = copyUriToCache(uri)
             if (localFile != null) {
-                loadSource(localFile.absolutePath)
+                val displayName = resolveDisplayName(uri) ?: localFile.name
+                val item = QueueItem(
+                    id = localFile.absolutePath,
+                    source = "local",
+                    title = displayName.substringBeforeLast('.'),
+                    path = localFile.absolutePath
+                )
+                playbackService?.setQueue(listOf(item), 0, true)
             } else {
                 pushError("读取本地音频文件失败")
             }
@@ -101,6 +122,16 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 pushError("读取歌词文件失败: ${e.message}")
+            }
+        }
+
+    private val audioPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            evalJs("window.__SPLAYER_PERMISSION__ && window.__SPLAYER_PERMISSION__(${granted});")
+            if (granted) {
+                playbackService?.scanLocalMusic { json ->
+                    evalJs("window.__SPLAYER_LIBRARY__ && window.__SPLAYER_LIBRARY__($json);")
+                }
             }
         }
 
@@ -135,6 +166,22 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
         requestNotificationPermissionIfNeeded()
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webReady) {
+                    webView.evaluateJavascript(
+                        "(function(){return window.__SPLAYER_BACK__ ? Boolean(window.__SPLAYER_BACK__()) : false;})()"
+                    ) { result ->
+                        if (result != "true") {
+                            moveTaskToBack(true)
+                        }
+                    }
+                } else {
+                    moveTaskToBack(true)
+                }
+            }
+        })
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#0B0D12"))
@@ -215,6 +262,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         uiHandler.removeCallbacks(pollRunnable)
+        httpExecutor.shutdownNow()
+        playbackService?.onTrackChanged = null
+        playbackService?.onQueueChanged = null
+        playbackService?.onError = null
         if (serviceBound) {
             unbindService(connection)
             serviceBound = false
@@ -222,6 +273,18 @@ class MainActivity : AppCompatActivity() {
         webView.removeJavascriptInterface("SPlayerAndroid")
         webView.destroy()
         super.onDestroy()
+    }
+
+    private fun requiredAudioPermission(): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+    }
+
+    private fun hasAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, requiredAudioPermission()) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun startPolling() {
@@ -237,14 +300,25 @@ class MainActivity : AppCompatActivity() {
     private fun pushCurrentTrackAndState() {
         val svc = playbackService ?: return
         if (!webReady) return
-        svc.getCurrentMetadata()?.let { pushTrack(it) }
+        svc.getCurrentMetadata()?.let { pushTrack(it, svc.getCurrentItem()) }
+        evalJs("window.__SPLAYER_QUEUE__ && window.__SPLAYER_QUEUE__(${svc.getQueueJson()});")
         val snap = svc.getSnapshot()
         val fft = if (snap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
         evalJs("window.__SPLAYER_STATE__ && window.__SPLAYER_STATE__(${snap.toWebJson(fft)});")
     }
 
-    private fun pushTrack(meta: TrackMetadata) {
-        evalJs("window.__SPLAYER_TRACK__ && window.__SPLAYER_TRACK__(${meta.toWebJson()});")
+    private fun pushTrack(meta: TrackMetadata, item: QueueItem?) {
+        val json = meta.toWebJson()
+        if (item != null) {
+            json.put("queueItem", item.toJson())
+            if (json.optString("coverUrl").isBlank() && item.coverUrl.isNotBlank()) {
+                json.put("coverUrl", item.coverUrl)
+            }
+            if (json.optString("source").isBlank()) {
+                json.put("source", item.source)
+            }
+        }
+        evalJs("window.__SPLAYER_TRACK__ && window.__SPLAYER_TRACK__($json);")
     }
 
     private fun pushError(message: String) {
@@ -259,21 +333,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadSource(source: String) {
-        val svc = playbackService ?: run {
-            pushError("播放服务尚未就绪")
-            return
-        }
-        val trimmed = source.trim()
-        if (trimmed.isEmpty()) {
-            pushError("请先选择本地文件或输入音频 URL")
-            return
-        }
-        svc.load(trimmed, true) { meta ->
-            pushTrack(meta)
-        }
-    }
-
     private fun interceptLocalAsset(uri: Uri): WebResourceResponse? {
         if (uri.scheme != "https" || uri.host != "splayer.local") {
             return null
@@ -284,7 +343,6 @@ class MainActivity : AppCompatActivity() {
             "Cache-Control" to "no-cache"
         )
 
-        // 映射封面缓存目录，避免 WebGL 流体背景触发 CORS 污染
         if (rawPath.startsWith("covers/")) {
             val fileName = rawPath.removePrefix("covers/")
             if (fileName.isBlank() || fileName.contains("..")) {
@@ -309,7 +367,6 @@ class MainActivity : AppCompatActivity() {
             val mime = guessMimeType(assetPath)
             WebResourceResponse(mime, "utf-8", 200, "OK", corsHeaders, stream)
         } catch (_: Exception) {
-            // SPA 回退到入口 HTML
             try {
                 val fallback = assets.open("web/mobile.html")
                 WebResourceResponse("text/html", "utf-8", 200, "OK", corsHeaders, fallback)
@@ -394,14 +451,109 @@ class MainActivity : AppCompatActivity() {
             val obj = JSONObject()
             obj.put("safeTop", safeTopDp)
             obj.put("safeBottom", safeBottomDp)
+            obj.put("hasAudioPermission", hasAudioPermission())
             val svc = playbackService
             if (svc != null) {
-                svc.getCurrentMetadata()?.let { obj.put("track", it.toWebJson()) }
+                svc.getCurrentMetadata()?.let { meta ->
+                    val trackJson = meta.toWebJson()
+                    val item = svc.getCurrentItem()
+                    if (item != null) {
+                        trackJson.put("queueItem", item.toJson())
+                        if (trackJson.optString("coverUrl").isBlank() && item.coverUrl.isNotBlank()) {
+                            trackJson.put("coverUrl", item.coverUrl)
+                        }
+                    }
+                    obj.put("track", trackJson)
+                }
+                obj.put("queue", svc.getQueueJson())
                 val snap = svc.getSnapshot()
                 val fft = if (snap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
                 obj.put("state", snap.toWebJson(fft))
             }
             return obj.toString()
+        }
+
+        @JavascriptInterface
+        fun hasAudioPermission(): Boolean = this@MainActivity.hasAudioPermission()
+
+        @JavascriptInterface
+        fun requestAudioPermission() {
+            uiHandler.post {
+                if (this@MainActivity.hasAudioPermission()) {
+                    evalJs("window.__SPLAYER_PERMISSION__ && window.__SPLAYER_PERMISSION__(true);")
+                    playbackService?.scanLocalMusic { json ->
+                        evalJs("window.__SPLAYER_LIBRARY__ && window.__SPLAYER_LIBRARY__($json);")
+                    }
+                } else {
+                    audioPermissionLauncher.launch(requiredAudioPermission())
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun scanLocalMusic() {
+            val svc = playbackService ?: return
+            svc.scanLocalMusic { json ->
+                evalJs("window.__SPLAYER_LIBRARY__ && window.__SPLAYER_LIBRARY__($json);")
+            }
+        }
+
+        @JavascriptInterface
+        fun setQueue(itemsJson: String, startIndex: Int, autoPlay: Boolean) {
+            try {
+                val arr = JSONArray(itemsJson)
+                val list = mutableListOf<QueueItem>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list.add(QueueItem.fromJson(it)) }
+                }
+                playbackService?.setQueue(list, startIndex, autoPlay)
+            } catch (e: Exception) {
+                pushError("设置播放队列失败: ${e.message}")
+            }
+        }
+
+        @JavascriptInterface
+        fun appendQueueItem(itemJson: String) {
+            try {
+                val item = QueueItem.fromJson(JSONObject(itemJson))
+                playbackService?.appendToQueue(item)
+            } catch (_: Exception) {
+            }
+        }
+
+        @JavascriptInterface
+        fun playQueueIndex(index: Int) {
+            playbackService?.playIndex(index)
+        }
+
+        @JavascriptInterface
+        fun removeQueueIndex(index: Int) {
+            playbackService?.removeQueueIndex(index)
+        }
+
+        @JavascriptInterface
+        fun clearQueue() {
+            playbackService?.clearQueue()
+        }
+
+        @JavascriptInterface
+        fun setRepeatMode(mode: String) {
+            playbackService?.setRepeatMode(mode)
+        }
+
+        @JavascriptInterface
+        fun setShuffleMode(mode: String) {
+            playbackService?.setShuffleMode(mode)
+        }
+
+        @JavascriptInterface
+        fun next() {
+            playbackService?.skipNext(fromAuto = false)
+        }
+
+        @JavascriptInterface
+        fun prev() {
+            playbackService?.skipPrev()
         }
 
         @JavascriptInterface
@@ -426,7 +578,15 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun loadUrl(url: String) {
-            loadSource(url)
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return
+            val item = QueueItem(
+                id = trimmed,
+                source = "url",
+                title = trimmed.substringAfterLast('/').substringBefore('?').ifBlank { "网络音频" },
+                path = trimmed
+            )
+            playbackService?.setQueue(listOf(item), 0, true)
         }
 
         @JavascriptInterface
@@ -485,5 +645,32 @@ class MainActivity : AppCompatActivity() {
                 uiHandler.post { startPolling() }
             }
         }
+
+        @JavascriptInterface
+        fun httpRequestAsync(
+            reqId: String,
+            url: String,
+            method: String,
+            headersJson: String,
+            body: String
+        ) {
+            httpExecutor.execute {
+                val res = PlatformHttp.request(
+                    urlStr = url,
+                    method = method,
+                    headersJson = headersJson.takeIf { it.isNotBlank() },
+                    body = body.takeIf { it.isNotBlank() }
+                )
+                evalJs(
+                    "window.__SPLAYER_HTTP_RESULT__ && window.__SPLAYER_HTTP_RESULT__(${JSONObject.quote(reqId)}, $res);"
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun decryptQrc(hexStr: String): String = PlatformHttp.decryptQrc(hexStr)
+
+        @JavascriptInterface
+        fun decryptKrc(base64Str: String): String = PlatformHttp.decryptKrc(base64Str)
     }
 }
