@@ -971,6 +971,7 @@ const applyTrackMeta = (meta: NativeTrackMeta): void => {
     pendingQualitySwitch = false;
   }
 
+  refreshAppInfo();
   void resolveTrackLyric(meta);
 };
 
@@ -1179,6 +1180,16 @@ const refreshCacheStats = (): void => {
   }
 };
 
+const refreshAppInfo = (): void => {
+  const raw = getAndroidBridge()?.getAppInfo();
+  if (!raw) return;
+  try {
+    appInfo.value = JSON.parse(raw) as NativeAppInfo;
+  } catch {
+    // 忽略异常
+  }
+};
+
 const handleClearCache = (target: "covers" | "tracks" | "webview" | "all"): void => {
   const raw = getAndroidBridge()?.clearCache(target);
   if (raw) {
@@ -1209,6 +1220,24 @@ const handleClearLibraryIndex = (): void => {
   showToast("已清除本地曲库索引，可随时重新扫描");
 };
 
+const fallbackCopyText = (text: string): boolean => {
+  const el = document.createElement("textarea");
+  el.value = text;
+  el.setAttribute("readonly", "");
+  el.style.position = "fixed";
+  el.style.opacity = "0";
+  document.body.appendChild(el);
+  el.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(el);
+  return ok;
+};
+
 const handleExportPrefs = async (): Promise<void> => {
   const payload = JSON.stringify(
     {
@@ -1229,7 +1258,11 @@ const handleExportPrefs = async (): Promise<void> => {
     await navigator.clipboard.writeText(payload);
     showToast("设置 JSON 已复制到剪贴板");
   } catch {
-    showToast("复制失败，请检查剪贴板权限");
+    if (fallbackCopyText(payload)) {
+      showToast("设置 JSON 已复制到剪贴板");
+    } else {
+      showToast("复制失败，请检查剪贴板权限");
+    }
   }
 };
 
@@ -1253,7 +1286,8 @@ const handleImportPrefs = (rawJson: string): void => {
       syncFftActive();
     }
     if (typeof parsed.ncmQuality === "string" && parsed.ncmQuality) {
-      selectNcmQuality(parsed.ncmQuality);
+      ncmQuality.value = parsed.ncmQuality;
+      getAndroidBridge()?.setNcmQuality(parsed.ncmQuality, false);
     }
     if (typeof parsed.ncmAllowFallback === "boolean") {
       ncmAllowFallback.value = parsed.ncmAllowFallback;
@@ -1290,11 +1324,13 @@ const handleResetPrefs = (): void => {
   syncPrefsToSettingsStore();
   syncFftActive();
   updateFadeConfig(true, 60);
+  ncmQuality.value = "lossless";
   pauseOnDeviceSwitch.value = true;
   rememberLastTrack.value = true;
   duckOnFocusLoss.value = true;
   ncmAllowFallback.value = true;
   ncmAllowTrial.value = true;
+  getAndroidBridge()?.setNcmQuality("lossless", false);
   getAndroidBridge()?.setPauseOnDeviceSwitch(true);
   getAndroidBridge()?.setRememberLastTrack(true);
   getAndroidBridge()?.setDuckOnFocusLoss(true);
@@ -1651,6 +1687,20 @@ onMounted(() => {
     showToast(msg);
   };
   window.__SPLAYER_STATE__ = (payload: NativePlaybackState) => applyPlaybackState(payload);
+  window.__SPLAYER_NATIVE_SETTINGS__ = (payload) => {
+    if (typeof payload.fadeEnabled === "boolean") fadeEnabled.value = payload.fadeEnabled;
+    if (typeof payload.fadeDuration === "number") fadeDurationMs.value = payload.fadeDuration;
+    if (typeof payload.pauseOnDeviceSwitch === "boolean") {
+      pauseOnDeviceSwitch.value = payload.pauseOnDeviceSwitch;
+    }
+    if (typeof payload.rememberLastTrack === "boolean") {
+      rememberLastTrack.value = payload.rememberLastTrack;
+    }
+    if (typeof payload.duckOnFocusLoss === "boolean") {
+      duckOnFocusLoss.value = payload.duckOnFocusLoss;
+    }
+    if (payload.appInfo) appInfo.value = payload.appInfo;
+  };
   window.__SPLAYER_NCM_AUTH__ = (cookie: string) => {
     if (cookie.includes("MUSIC_U=")) {
       ncmLoggedIn.value = true;
@@ -1747,6 +1797,7 @@ onUnmounted(() => {
   delete window.__SPLAYER_LYRIC__;
   delete window.__SPLAYER_ERROR__;
   delete window.__SPLAYER_STATE__;
+  delete window.__SPLAYER_NATIVE_SETTINGS__;
   delete window.__SPLAYER_NCM_AUTH__;
 });
 </script>
@@ -2269,6 +2320,7 @@ onUnmounted(() => {
             @pick-audio="handlePickAudio"
             @open-url="activeDrawer = 'url'"
             @refresh-cache="refreshCacheStats"
+            @refresh-app-info="refreshAppInfo"
             @clear-cache="handleClearCache"
             @clear-library-index="handleClearLibraryIndex"
             @export-prefs="handleExportPrefs"

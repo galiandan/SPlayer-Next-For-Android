@@ -308,9 +308,9 @@ withDefaults(
     </template>
     <template v-else-if="name === 'sliders'">
       <path d="M5 7H19M5 12H19M5 17H19" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-      <circle cx="9" cy="7" r="2.1" fill="#000" stroke="currentColor" stroke-width="1.8" />
-      <circle cx="15" cy="12" r="2.1" fill="#000" stroke="currentColor" stroke-width="1.8" />
-      <circle cx="10.5" cy="17" r="2.1" fill="#000" stroke="currentColor" stroke-width="1.8" />
+      <circle cx="9" cy="7" r="2.1" fill="currentColor" />
+      <circle cx="15" cy="12" r="2.1" fill="currentColor" />
+      <circle cx="10.5" cy="17" r="2.1" fill="currentColor" />
     </template>
     <template v-else-if="name === 'cloud'">
       <path

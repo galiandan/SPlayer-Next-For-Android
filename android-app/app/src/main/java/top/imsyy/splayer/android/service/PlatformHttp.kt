@@ -238,13 +238,18 @@ object PlatformHttp {
             val candidates = if (allowFallback) NCM_QUALITY_ORDER.drop(startIdx) else listOf(targetQuality)
             var trialFallback: ResolvedPlayUrl? = null
             var rejectedActualLevel = ""
+            var sawTrial = false
+            var sawNetworkError = false
 
             for (level in candidates) {
                 val encodedIds = URLEncoder.encode("[$songId]", "UTF-8")
                 val apiUrl =
                     "https://music.163.com/api/song/enhance/player/url/v1?ids=$encodedIds&level=$level&encodeType=flac"
                 val resp = request(apiUrl, "GET", headers)
-                if (!resp.optBoolean("ok")) continue
+                if (!resp.optBoolean("ok")) {
+                    sawNetworkError = true
+                    continue
+                }
                 try {
                     val json = JSONObject(resp.optString("body"))
                     val item = json.optJSONArray("data")?.optJSONObject(0) ?: continue
@@ -255,6 +260,7 @@ object PlatformHttp {
                     val br = item.optInt("br", 0)
                     val size = item.optLong("size", 0L)
                     val isTrial = !item.isNull("freeTrialInfo") && item.optJSONObject("freeTrialInfo") != null
+                    if (isTrial) sawTrial = true
                     val reqIdx = NCM_QUALITY_ORDER.indexOf(targetQuality)
                     val actIdx = NCM_QUALITY_ORDER.indexOf(actualLevel)
                     val degraded = if (reqIdx >= 0 && actIdx >= 0) actIdx > reqIdx else actualLevel != targetQuality
@@ -282,28 +288,33 @@ object PlatformHttp {
                 }
             }
             if (ncmAllowTrial && trialFallback != null) return trialFallback
-            if (!ncmAllowTrial && !allowFallback) {
-                val hint = if (rejectedActualLevel.isNotBlank()) {
-                    "当前账号无法播放「${ncmLevelLabel(targetQuality)}」（服务端仅返回「${ncmLevelLabel(rejectedActualLevel)}」），可开启自动降级或切换音质"
-                } else {
-                    "当前账号无「${ncmLevelLabel(targetQuality)}」完整版播放权限（已关闭试听）"
-                }
-                return ResolvedPlayUrl(url = "", requestedLevel = targetQuality, source = "v1", error = hint)
-            }
             if (!allowFallback) {
-                val hint = if (rejectedActualLevel.isNotBlank()) {
-                    "当前账号无法播放「${ncmLevelLabel(targetQuality)}」（服务端仅返回「${ncmLevelLabel(rejectedActualLevel)}」），可开启自动降级或切换音质"
-                } else {
-                    "当前账号无「${ncmLevelLabel(targetQuality)}」播放权限，可开启自动降级或切换音质"
+                val hint = when {
+                    rejectedActualLevel.isNotBlank() ->
+                        "当前账号无法播放「${ncmLevelLabel(targetQuality)}」（服务端仅返回「${ncmLevelLabel(rejectedActualLevel)}」），可开启自动降级或切换音质"
+                    !ncmAllowTrial && sawTrial ->
+                        "当前账号仅可试听「${ncmLevelLabel(targetQuality)}」（已关闭试听片段播放）"
+                    sawNetworkError ->
+                        "获取「${ncmLevelLabel(targetQuality)}」播放链接失败，请检查网络或重试"
+                    else ->
+                        "当前账号无「${ncmLevelLabel(targetQuality)}」播放权限，可开启自动降级或切换音质"
                 }
                 return ResolvedPlayUrl(url = "", requestedLevel = targetQuality, source = "v1", error = hint)
             }
-            if (!ncmAllowTrial) {
+            if (!ncmAllowTrial && sawTrial) {
                 return ResolvedPlayUrl(
                     url = "",
                     requestedLevel = targetQuality,
                     source = "v1",
                     error = "当前曲目仅提供试听片段（已在设置中关闭试听播放）"
+                )
+            }
+            if (sawNetworkError) {
+                return ResolvedPlayUrl(
+                    url = "",
+                    requestedLevel = targetQuality,
+                    source = "v1",
+                    error = "获取播放链接失败，请检查网络连接"
                 )
             }
         }

@@ -50,7 +50,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * 托管 Vue 3 移动曲库 + 在线平台 + AMLL 逐字歌词界面的全屏 WebView 容器
@@ -155,7 +157,7 @@ class MainActivity : AppCompatActivity() {
             val svc = playbackService
             var nextDelay = 1000L
             if (svc != null && isUiVisible && webReady) {
-                val snap = svc.getSnapshot()
+                val snap = svc.getDisplaySnapshot()
                 val wantFft = snap.isPlaying && svc.isFftEnabled()
                 val fft = if (wantFft) svc.getFft() else null
                 evalJs("window.__SPLAYER_STATE__ && window.__SPLAYER_STATE__(${snap.toWebJson(fft)});")
@@ -281,6 +283,7 @@ class MainActivity : AppCompatActivity() {
         httpExecutor.shutdownNow()
         playbackService?.onTrackChanged = null
         playbackService?.onQueueChanged = null
+        playbackService?.onStateChanged = null
         playbackService?.onError = null
         if (serviceBound) {
             unbindService(connection)
@@ -316,9 +319,18 @@ class MainActivity : AppCompatActivity() {
     private fun pushCurrentTrackAndState() {
         val svc = playbackService ?: return
         if (!webReady) return
+        val nativeSettings = JSONObject().apply {
+            put("fadeEnabled", svc.isFadeEnabled())
+            put("fadeDuration", svc.getFadeDurationMs())
+            put("pauseOnDeviceSwitch", svc.isPauseOnDeviceSwitch())
+            put("rememberLastTrack", svc.isRememberLastTrack())
+            put("duckOnFocusLoss", svc.isDuckOnFocusLoss())
+            put("appInfo", buildAppInfoJson())
+        }
+        evalJs("window.__SPLAYER_NATIVE_SETTINGS__ && window.__SPLAYER_NATIVE_SETTINGS__($nativeSettings);")
         svc.getCurrentMetadata()?.let { pushTrack(it, svc.getCurrentItem()) }
         evalJs("window.__SPLAYER_QUEUE__ && window.__SPLAYER_QUEUE__(${svc.getQueueJson()});")
-        val snap = svc.getSnapshot()
+        val snap = svc.getDisplaySnapshot()
         val fft = if (snap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
         evalJs("window.__SPLAYER_STATE__ && window.__SPLAYER_STATE__(${snap.toWebJson(fft)});")
     }
@@ -736,13 +748,7 @@ class MainActivity : AppCompatActivity() {
                     obj.put("track", trackJson)
                 }
                 obj.put("queue", svc.getQueueJson())
-                val snap = svc.getSnapshot()
-                val resumePos = svc.getPendingResumePositionSec()
-                val displaySnap = if (snap.state == "idle" && resumePos != null) {
-                    snap.copy(position = resumePos, duration = svc.getCurrentMetadata()?.duration ?: snap.duration)
-                } else {
-                    snap
-                }
+                val displaySnap = svc.getDisplaySnapshot()
                 val fft = if (displaySnap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
                 obj.put("state", displaySnap.toWebJson(fft))
             }
@@ -1028,30 +1034,29 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun clearCache(target: String): String {
+            val clearWebViewSync = {
+                val latch = CountDownLatch(1)
+                uiHandler.post {
+                    try {
+                        if (!isDestroyed) webView.clearCache(true)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+            }
             when (target.lowercase()) {
                 "covers" -> clearDirContents(File(cacheDir, "covers"))
                 "tracks" -> {
                     lastTempTrack = null
                     clearDirContents(File(cacheDir, "tracks"))
                 }
-                "webview" -> {
-                    uiHandler.post { webView.clearCache(true) }
-                    cacheDir.listFiles()?.forEach { child ->
-                        if (child.name != "covers" && child.name != "tracks") {
-                            runCatching { child.deleteRecursively() }
-                        }
-                    }
-                }
+                "webview" -> clearWebViewSync()
                 "all" -> {
                     lastTempTrack = null
                     clearDirContents(File(cacheDir, "covers"))
                     clearDirContents(File(cacheDir, "tracks"))
-                    uiHandler.post { webView.clearCache(true) }
-                    cacheDir.listFiles()?.forEach { child ->
-                        if (child.name != "covers" && child.name != "tracks") {
-                            runCatching { child.deleteRecursively() }
-                        }
-                    }
+                    clearWebViewSync()
                 }
             }
             return buildCacheStatsJson().toString()

@@ -61,6 +61,7 @@ const emit = defineEmits<{
   (e: "pick-audio"): void;
   (e: "open-url"): void;
   (e: "refresh-cache"): void;
+  (e: "refresh-app-info"): void;
   (e: "clear-cache", target: "covers" | "tracks" | "webview" | "all"): void;
   (e: "clear-library-index"): void;
   (e: "export-prefs"): void;
@@ -102,6 +103,8 @@ const goSection = (next: SettingsSection): void => {
   emit("update:section", next);
   if (next === "storage") {
     emit("refresh-cache");
+  } else if (next === "about") {
+    emit("refresh-app-info");
   }
 };
 

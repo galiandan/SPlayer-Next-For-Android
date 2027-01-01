@@ -304,6 +304,11 @@ class PlaybackService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        savePlaybackState()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         savePlaybackState()
         if (noisyReceiverRegistered) {
@@ -373,6 +378,11 @@ class PlaybackService : Service() {
             queue.clear()
             currentIndex = -1
         }
+        currentItem = null
+        currentMetadata = null
+        currentQualityInfo = null
+        pendingResumePositionSec = null
+        clearSavedPlaybackState()
         notifyQueueChanged()
     }
 
@@ -490,7 +500,6 @@ class PlaybackService : Service() {
             return
         }
 
-        currentQualityInfo = resolvedInfo?.toJson()
         requestAudioFocus()
         val raw = NativeAudioEngine.nativeLoad(handle, resolvedSource, true)
         val parsed = TrackMetadata.fromJson(raw)
@@ -500,6 +509,7 @@ class PlaybackService : Service() {
             return
         }
 
+        currentQualityInfo = resolvedInfo?.toJson()
         if (startPosSec != null && startPosSec > 1.0) {
             NativeAudioEngine.nativeSeek(handle, startPosSec)
         }
@@ -646,9 +656,20 @@ class PlaybackService : Service() {
     fun seek(positionSec: Double) {
         val handle = engineHandle.get()
         if (handle == 0L) return
+        val clamped = positionSec.coerceAtLeast(0.0)
+        val snap = getSnapshot()
+        if (snap.state == "idle" && currentItem != null) {
+            pendingResumePositionSec = clamped
+            savePlaybackState(clamped)
+            onStateChanged?.invoke(getDisplaySnapshot())
+            return
+        }
         scope.launch {
-            NativeAudioEngine.nativeSeek(handle, positionSec)
-            pushStateSnapshot()
+            NativeAudioEngine.nativeSeek(handle, clamped)
+            val updated = pushStateSnapshot()
+            if (!updated.isPlaying) {
+                savePlaybackState(clamped)
+            }
             updatePlaybackState()
         }
     }
@@ -857,6 +878,20 @@ class PlaybackService : Service() {
         val handle = engineHandle.get()
         if (handle == 0L) return PlayerSnapshot()
         return PlayerSnapshot.fromJson(NativeAudioEngine.nativeGetStatus(handle))
+    }
+
+    /** 返回面向 UI 的快照：idle 记忆续播态下叠加保存的进度与时长 */
+    fun getDisplaySnapshot(): PlayerSnapshot {
+        val snap = getSnapshot()
+        val resumePos = pendingResumePositionSec
+        return if (snap.state == "idle" && currentItem != null) {
+            snap.copy(
+                position = resumePos ?: snap.position,
+                duration = currentMetadata?.duration?.takeIf { it > 0.0 } ?: snap.duration
+            )
+        } else {
+            snap
+        }
     }
 
     fun getCurrentMetadata(): TrackMetadata? = currentMetadata
