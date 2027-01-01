@@ -3912,6 +3912,28 @@ button {
   -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 7%, #000 90%, transparent 100%);
 }
 
+/* 规避 amll-core 亮度窗口（当前行 +2）预建亮暗副本时 opacity 过渡闪烁及 WebView 图层延迟 */
+.am-np-lyric-stage :deep([class*="lyricLine"]:not([class*="Wrapper"])) {
+  content-visibility: visible;
+}
+
+.am-np-lyric-stage
+  :deep(
+    [class*="lyricLine"]:not([class*="Wrapper"]):not([class*="gradientMask"])
+      > [class*="lyricMainLineBright"]
+  ) {
+  opacity: 0;
+  transition: none;
+}
+
+.am-np-lyric-stage
+  :deep(
+    [class*="lyricLine"]:not([class*="Wrapper"]):not([class*="gradientMask"])
+      > [class*="lyricMainLineDim"]
+  ) {
+  transition: none;
+}
+
 .am-np-empty-lyric {
   height: 100%;
   display: flex;
