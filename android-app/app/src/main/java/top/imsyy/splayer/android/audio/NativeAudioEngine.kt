@@ -43,6 +43,7 @@ object NativeAudioEngine {
     external fun nativeSetSpeed(handle: Long, speed: Float)
     external fun nativeSetPitch(handle: Long, semitones: Int)
     external fun nativeSetNormalizationEnabled(handle: Long, enabled: Boolean)
+    external fun nativeSetFadeDuration(handle: Long, durationMs: Long)
     external fun nativeSetFftEnabled(handle: Long, enabled: Boolean)
     external fun nativeGetFft(handle: Long): FloatArray?
     external fun nativeScanDirectories(dirsJson: String, coverCacheDir: String): String?
@@ -147,6 +148,7 @@ data class PlayerSnapshot(
     val pitch: Int = 0,
     val equalizerEnabled: Boolean = false,
     val normalizationEnabled: Boolean = false,
+    val fadeDuration: Long = 60L,
 ) {
     val isPlaying: Boolean get() = state == "playing"
 
@@ -161,6 +163,7 @@ data class PlayerSnapshot(
         obj.put("pitch", pitch)
         obj.put("equalizerEnabled", equalizerEnabled)
         obj.put("normalizationEnabled", normalizationEnabled)
+        obj.put("fadeDuration", fadeDuration)
         if (fft != null && fft.isNotEmpty()) {
             val arr = JSONArray()
             for (v in fft) arr.put(v.toDouble())
@@ -184,6 +187,7 @@ data class PlayerSnapshot(
                     pitch = obj.optInt("pitch", 0),
                     equalizerEnabled = obj.optBoolean("equalizerEnabled", false),
                     normalizationEnabled = obj.optBoolean("normalizationEnabled", false),
+                    fadeDuration = obj.optLong("fadeDuration", 60L),
                 )
             } catch (_: Exception) {
                 PlayerSnapshot()

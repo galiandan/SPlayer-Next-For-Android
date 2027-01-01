@@ -142,6 +142,26 @@ class PlaybackService : Service() {
     private var fftEnabled: Boolean = false
     private var noisyReceiverRegistered = false
 
+    // 持久化播放设置
+    @Volatile
+    private var fadeEnabled: Boolean = true
+
+    @Volatile
+    private var fadeDurationMs: Long = 60L
+
+    @Volatile
+    private var pauseOnDeviceSwitch: Boolean = true
+
+    @Volatile
+    private var rememberLastTrack: Boolean = true
+
+    @Volatile
+    private var duckOnFocusLoss: Boolean = true
+
+    // 上次退出时保存的待续播进度（秒），仅在首次点击播放时加载使用
+    @Volatile
+    private var pendingResumePositionSec: Double? = null
+
     // 播放队列状态（由 service 权威持有，保障锁屏/后台自动切歌）
     private val queueLock = Any()
     private val queue = mutableListOf<QueueItem>()
@@ -163,7 +183,7 @@ class PlaybackService : Service() {
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && pauseOnDeviceSwitch) {
                 pause()
             }
         }
@@ -180,9 +200,13 @@ class PlaybackService : Service() {
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                val handle = engineHandle.get()
-                if (handle != 0L) {
-                    NativeAudioEngine.nativeSetVolume(handle, userVolume * 0.3f)
+                if (duckOnFocusLoss) {
+                    val handle = engineHandle.get()
+                    if (handle != 0L) {
+                        NativeAudioEngine.nativeSetVolume(handle, userVolume * 0.3f)
+                    }
+                } else {
+                    pause()
                 }
             }
         }
@@ -191,6 +215,7 @@ class PlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        loadServiceSettings()
         createNotificationChannel()
 
         if (NativeAudioEngine.isLoaded) {
@@ -200,7 +225,12 @@ class PlaybackService : Service() {
             if (created != 0L) {
                 val coverDir = File(cacheDir, "covers").apply { mkdirs() }
                 NativeAudioEngine.nativeSetCoverCacheDir(created, coverDir.absolutePath)
+                applyFadeConfig()
             }
+        }
+
+        if (rememberLastTrack) {
+            restorePlaybackState()
         }
 
         mediaSession = MediaSessionCompat(this, "SPlayerNextSession").apply {
@@ -275,6 +305,7 @@ class PlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        savePlaybackState()
         if (noisyReceiverRegistered) {
             unregisterReceiver(noisyReceiver)
             noisyReceiverRegistered = false
@@ -422,7 +453,7 @@ class PlaybackService : Service() {
         }
     }
 
-    private fun playQueueItemInternal(item: QueueItem) {
+    private fun playQueueItemInternal(item: QueueItem, startPosSec: Double? = null) {
         val handle = engineHandle.get()
         if (handle == 0L) {
             val detail = NativeAudioEngine.loadError?.let { ": $it" } ?: ""
@@ -430,6 +461,7 @@ class PlaybackService : Service() {
             return
         }
         currentItem = item
+        pendingResumePositionSec = null
         var resolvedInfo: ResolvedPlayUrl? = null
         val resolvedSource = when (item.source.lowercase()) {
             "local", "url" -> item.path
@@ -468,6 +500,10 @@ class PlaybackService : Service() {
             return
         }
 
+        if (startPosSec != null && startPosSec > 1.0) {
+            NativeAudioEngine.nativeSeek(handle, startPosSec)
+        }
+
         // 用队列项信息兜底在线流缺失或为 null 的标签/封面
         val cleanTitle = parsed.title.takeIf { it.isNotBlank() && it != "null" && it != "未知曲目" }
         val cleanArtist = parsed.artist.takeIf { it.isNotBlank() && it != "null" && it != "未知歌手" }
@@ -482,6 +518,7 @@ class PlaybackService : Service() {
             duration = if (parsed.duration > 0.0) parsed.duration else item.duration,
         )
         currentMetadata = merged
+        savePlaybackState(startPosSec ?: 0.0)
         updateMediaSessionMetadata(merged)
         updatePlaybackState()
         promoteForeground(buildNotification(merged, true))
@@ -559,6 +596,13 @@ class PlaybackService : Service() {
     fun play() {
         val handle = engineHandle.get()
         if (handle == 0L) return
+        val snap = getSnapshot()
+        val savedItem = currentItem
+        val resumePos = pendingResumePositionSec
+        if (snap.state == "idle" && savedItem != null) {
+            scope.launch { playQueueItemInternal(savedItem, resumePos) }
+            return
+        }
         scope.launch {
             requestAudioFocus()
             val ok = NativeAudioEngine.nativePlay(handle)
@@ -575,7 +619,8 @@ class PlaybackService : Service() {
         if (handle == 0L) return
         scope.launch {
             NativeAudioEngine.nativePause(handle)
-            pushStateSnapshot()
+            val snap = pushStateSnapshot()
+            savePlaybackState(snap.position)
             updatePlaybackState()
             currentMetadata?.let {
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -588,6 +633,8 @@ class PlaybackService : Service() {
         val handle = engineHandle.get()
         if (handle == 0L) return
         scope.launch {
+            val pos = getSnapshot().position
+            savePlaybackState(pos)
             NativeAudioEngine.nativeStop(handle)
             abandonAudioFocus()
             pushStateSnapshot()
@@ -658,6 +705,153 @@ class PlaybackService : Service() {
     }
 
     fun isFftEnabled(): Boolean = fftEnabled
+
+    private fun loadServiceSettings() {
+        val prefs = getSharedPreferences("splayer_settings", Context.MODE_PRIVATE)
+        fadeEnabled = prefs.getBoolean("fade_enabled", true)
+        fadeDurationMs = prefs.getLong("fade_duration_ms", 60L).coerceIn(0L, 600L)
+        pauseOnDeviceSwitch = prefs.getBoolean("pause_on_device_switch", true)
+        rememberLastTrack = prefs.getBoolean("remember_last_track", true)
+        duckOnFocusLoss = prefs.getBoolean("duck_on_focus_loss", true)
+    }
+
+    private fun applyFadeConfig() {
+        val handle = engineHandle.get()
+        if (handle != 0L) {
+            val effectiveMs = if (fadeEnabled) fadeDurationMs.coerceIn(0L, 600L) else 0L
+            NativeAudioEngine.nativeSetFadeDuration(handle, effectiveMs)
+        }
+    }
+
+    /** 设置淡入淡出开关与时长（毫秒） */
+    fun setFadeConfig(enabled: Boolean, durationMs: Long) {
+        fadeEnabled = enabled
+        fadeDurationMs = durationMs.coerceIn(0L, 600L)
+        getSharedPreferences("splayer_settings", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("fade_enabled", fadeEnabled)
+            .putLong("fade_duration_ms", fadeDurationMs)
+            .apply()
+        applyFadeConfig()
+    }
+
+    fun isFadeEnabled(): Boolean = fadeEnabled
+    fun getFadeDurationMs(): Long = fadeDurationMs
+
+    /** 设置耳机/蓝牙断开时是否自动暂停 */
+    fun setPauseOnDeviceSwitch(enabled: Boolean) {
+        pauseOnDeviceSwitch = enabled
+        getSharedPreferences("splayer_settings", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("pause_on_device_switch", enabled)
+            .apply()
+    }
+
+    fun isPauseOnDeviceSwitch(): Boolean = pauseOnDeviceSwitch
+
+    /** 设置是否记住上次播放曲目与进度 */
+    fun setRememberLastTrack(enabled: Boolean) {
+        rememberLastTrack = enabled
+        getSharedPreferences("splayer_settings", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("remember_last_track", enabled)
+            .apply()
+        if (!enabled) {
+            clearSavedPlaybackState()
+        } else {
+            savePlaybackState()
+        }
+    }
+
+    fun isRememberLastTrack(): Boolean = rememberLastTrack
+
+    /** 设置短暂丢失音频焦点时是否降低音量而非暂停 */
+    fun setDuckOnFocusLoss(enabled: Boolean) {
+        duckOnFocusLoss = enabled
+        getSharedPreferences("splayer_settings", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("duck_on_focus_loss", enabled)
+            .apply()
+    }
+
+    fun isDuckOnFocusLoss(): Boolean = duckOnFocusLoss
+
+    fun getPendingResumePositionSec(): Double? = pendingResumePositionSec
+
+    private fun savePlaybackState(positionOverrideSec: Double? = null) {
+        if (!rememberLastTrack) return
+        val item = currentItem ?: return
+        try {
+            val arr = JSONArray()
+            val idx: Int
+            synchronized(queueLock) {
+                idx = currentIndex
+                val maxItems = queue.size.coerceAtMost(200)
+                for (i in 0 until maxItems) {
+                    arr.put(queue[i].toJson())
+                }
+            }
+            val posSec = (positionOverrideSec ?: getSnapshot().position).coerceAtLeast(0.0)
+            getSharedPreferences("splayer_playback", Context.MODE_PRIVATE)
+                .edit()
+                .putString("queue_json", arr.toString())
+                .putInt("current_index", idx)
+                .putString("current_item_json", item.toJson().toString())
+                .putLong("position_ms", (posSec * 1000.0).toLong())
+                .putString("repeat_mode", repeatMode)
+                .putString("shuffle_mode", shuffleMode)
+                .apply()
+        } catch (_: Exception) {
+            // 忽略序列化异常，避免影响播放
+        }
+    }
+
+    private fun restorePlaybackState() {
+        try {
+            val prefs = getSharedPreferences("splayer_playback", Context.MODE_PRIVATE)
+            val itemRaw = prefs.getString("current_item_json", null) ?: return
+            val item = QueueItem.fromJson(JSONObject(itemRaw))
+            val qRaw = prefs.getString("queue_json", null)
+            val restoredQueue = mutableListOf<QueueItem>()
+            if (!qRaw.isNullOrBlank()) {
+                val arr = JSONArray(qRaw)
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { restoredQueue.add(QueueItem.fromJson(it)) }
+                }
+            }
+            if (restoredQueue.isEmpty()) restoredQueue.add(item)
+            val savedIdx = prefs.getInt("current_index", 0).coerceIn(0, restoredQueue.lastIndex)
+            synchronized(queueLock) {
+                queue.clear()
+                queue.addAll(restoredQueue)
+                currentIndex = savedIdx
+            }
+            repeatMode = prefs.getString("repeat_mode", "list") ?: "list"
+            shuffleMode = prefs.getString("shuffle_mode", "off") ?: "off"
+            currentItem = item
+            val posMs = prefs.getLong("position_ms", 0L).coerceAtLeast(0L)
+            pendingResumePositionSec = (posMs / 1000.0).takeIf { it > 0.5 }
+            currentMetadata = TrackMetadata(
+                ok = true,
+                title = item.title,
+                artist = item.artist,
+                album = item.album,
+                duration = item.duration,
+                sampleRate = item.sampleRate,
+                bitsPerSample = item.bitsPerSample,
+                codec = item.codec,
+                coverFileName = item.coverFileName.takeIf { it.isNotBlank() },
+            )
+        } catch (_: Exception) {
+            // 损坏的历史快照直接跳过
+        }
+    }
+
+    /** 清理持久化的上次播放队列与进度 */
+    fun clearSavedPlaybackState() {
+        pendingResumePositionSec = null
+        getSharedPreferences("splayer_playback", Context.MODE_PRIVATE).edit().clear().apply()
+    }
 
     fun getSnapshot(): PlayerSnapshot {
         val handle = engineHandle.get()

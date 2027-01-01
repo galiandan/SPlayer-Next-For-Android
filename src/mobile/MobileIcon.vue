@@ -27,7 +27,12 @@ export type MobileIconName =
   | "close"
   | "trash"
   | "heart"
-  | "undo";
+  | "undo"
+  | "palette"
+  | "sliders"
+  | "cloud"
+  | "database"
+  | "info";
 
 withDefaults(
   defineProps<{
@@ -289,6 +294,49 @@ withDefaults(
         stroke-width="2"
         stroke-linecap="round"
       />
+    </template>
+    <template v-else-if="name === 'palette'">
+      <path
+        d="M12 3.5C7.3 3.5 3.5 7.1 3.5 11.6C3.5 16.1 7.3 19.7 12 19.7H13.4C14.7 19.7 15.6 18.7 15.6 17.5C15.6 16.9 15.4 16.4 15 16C14.6 15.6 14.4 15 14.4 14.5C14.4 13.3 15.4 12.4 16.6 12.4H18.1C19.6 12.4 20.5 11.2 20.5 9.8C20.5 6.3 16.7 3.5 12 3.5Z"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linejoin="round"
+      />
+      <circle cx="8" cy="11.5" r="1.2" fill="currentColor" />
+      <circle cx="10.2" cy="7.8" r="1.2" fill="currentColor" />
+      <circle cx="14.5" cy="7.8" r="1.2" fill="currentColor" />
+    </template>
+    <template v-else-if="name === 'sliders'">
+      <path d="M5 7H19M5 12H19M5 17H19" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      <circle cx="9" cy="7" r="2.1" fill="#000" stroke="currentColor" stroke-width="1.8" />
+      <circle cx="15" cy="12" r="2.1" fill="#000" stroke="currentColor" stroke-width="1.8" />
+      <circle cx="10.5" cy="17" r="2.1" fill="#000" stroke="currentColor" stroke-width="1.8" />
+    </template>
+    <template v-else-if="name === 'cloud'">
+      <path
+        d="M7.2 18.2H17.3C19.5 18.2 21 16.6 21 14.6C21 12.7 19.7 11.2 17.9 11C17.4 7.9 14.8 5.8 11.7 5.8C8.3 5.8 5.6 8.4 5.5 11.7C3.9 12.2 3 13.5 3 15.1C3 16.9 4.8 18.2 7.2 18.2Z"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linejoin="round"
+      />
+    </template>
+    <template v-else-if="name === 'database'">
+      <ellipse cx="12" cy="6.2" rx="7.2" ry="2.7" stroke="currentColor" stroke-width="1.8" />
+      <path
+        d="M4.8 6.2V17.8C4.8 19.3 8 20.5 12 20.5C16 20.5 19.2 19.3 19.2 17.8V6.2"
+        stroke="currentColor"
+        stroke-width="1.8"
+      />
+      <path
+        d="M4.8 12C4.8 13.5 8 14.7 12 14.7C16 14.7 19.2 13.5 19.2 12"
+        stroke="currentColor"
+        stroke-width="1.8"
+      />
+    </template>
+    <template v-else-if="name === 'info'">
+      <circle cx="12" cy="12" r="8.8" stroke="currentColor" stroke-width="1.8" />
+      <path d="M12 11V16.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      <circle cx="12" cy="7.9" r="1.2" fill="currentColor" />
     </template>
   </svg>
 </template>

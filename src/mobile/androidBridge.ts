@@ -70,7 +70,31 @@ export interface NativePlaybackState {
   pitch: number;
   equalizerEnabled: boolean;
   normalizationEnabled: boolean;
+  fadeDuration?: number;
   fft?: number[];
+}
+
+/** 原生缓存目录统计 */
+export interface NativeCacheStats {
+  coverBytes: number;
+  coverFiles: number;
+  trackBytes: number;
+  trackFiles: number;
+  webBytes: number;
+  webFiles: number;
+  totalBytes: number;
+}
+
+/** 原生应用与 Rust 引擎状态信息 */
+export interface NativeAppInfo {
+  versionName: string;
+  versionCode: number;
+  rustEngineLoaded: boolean;
+  androidVersion: string;
+  sdkInt: number;
+  deviceModel: string;
+  outputSampleRate: number;
+  outputChannels: number;
 }
 
 export interface NativeQueueState {
@@ -151,6 +175,15 @@ export interface SPlayerAndroidBridge {
   getNcmQuality(): string;
   setNcmAllowFallback(enabled: boolean): void;
   getNcmAllowFallback(): boolean;
+  setNcmAllowTrial(enabled: boolean): void;
+  getNcmAllowTrial(): boolean;
+  setFadeConfig(enabled: boolean, durationMs: number): void;
+  setPauseOnDeviceSwitch(enabled: boolean): void;
+  setRememberLastTrack(enabled: boolean): void;
+  setDuckOnFocusLoss(enabled: boolean): void;
+  getCacheStats(): string;
+  clearCache(target: string): string;
+  getAppInfo(): string;
 }
 
 declare global {

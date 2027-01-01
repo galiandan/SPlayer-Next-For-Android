@@ -17,6 +17,8 @@ import type { PlayerBgRenderer } from "@/types/settings";
 import {
   getAndroidBridge,
   type MobileQueueItem,
+  type NativeAppInfo,
+  type NativeCacheStats,
   type NativePlaybackState,
   type NativeQualityInfo,
   type NativeQueueState,
@@ -40,10 +42,19 @@ import {
   type OnlinePlaylist,
 } from "./platformApi";
 import MobileIcon from "./MobileIcon.vue";
+import MobileSettings from "./MobileSettings.vue";
+import {
+  createDefaultMobilePrefs,
+  formatBytes,
+  loadMobilePrefs,
+  saveMobilePrefs,
+  type MobilePrefs,
+  type PowerMode,
+  type SettingsSection,
+} from "./mobileSettings";
 
 type TabKey = "library" | "discover" | "search" | "account";
 type LibraryView = "songs" | "albums" | "artists" | "folders";
-type PowerMode = "eco" | "balanced" | "vivid";
 type DrawerKind = "none" | "queue" | "dsp" | "lyric" | "url" | "more" | "cookie" | "quality";
 
 const NCM_QUALITY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
@@ -55,9 +66,7 @@ const NCM_QUALITY_OPTIONS: Array<{ key: string; label: string; desc: string }> =
   { key: "jymaster", label: "超清母带", desc: "最高母带级音质" },
 ];
 
-const POWER_MODE_KEY = "splayer_mobile_power_mode";
 const LIBRARY_CACHE_KEY = "splayer_mobile_library_v1";
-const LYRIC_RETURN_DELAY_MS = 3500;
 
 const BROWSE_CATEGORIES: Array<{ label: string; keyword: string; gradient: string }> = [
   { label: "华语流行", keyword: "华语流行", gradient: "linear-gradient(135deg, #fa2d48 0%, #9b1634 100%)" },
@@ -131,19 +140,40 @@ const durationMs = ref(0);
 const isSeekingUi = ref(false);
 const seekPreviewMs = ref(0);
 
-// 功耗与视觉模式
-const loadSavedPowerMode = (): PowerMode => {
-  try {
-    const raw = localStorage.getItem(POWER_MODE_KEY);
-    if (raw === "eco" || raw === "balanced" || raw === "vivid") return raw;
-  } catch {
-    // 忽略存储异常
-  }
-  return "eco";
+// 移动端持久化偏好（对齐 SPlayer-Next 原版设置）
+const mobilePrefs = ref<MobilePrefs>(loadMobilePrefs());
+const syncPrefsToSettingsStore = (): void => {
+  const p = mobilePrefs.value;
+  settings.lyric.useAMSpring = p.useAMSpring;
+  settings.lyric.amllCleanUnintentionalOverlaps = p.amllCleanUnintentionalOverlaps;
+  settings.lyric.amllTryAdvanceStartTime = p.amllTryAdvanceStartTime;
+  settings.lyric.amllSyncMainAndBackgroundLines = p.amllSyncMainAndBackgroundLines;
+  settings.lyric.amllNormalizeSpaces = p.amllNormalizeSpaces;
+  settings.lyric.amllResetLineTimestamps = p.amllResetLineTimestamps;
 };
-const powerMode = ref<PowerMode>(loadSavedPowerMode());
-const showSpectrum = ref(powerMode.value === "vivid");
-const bgEngine = ref<PlayerBgRenderer>("mesh");
+syncPrefsToSettingsStore();
+
+const powerMode = computed<PowerMode>({
+  get: () => mobilePrefs.value.powerMode,
+  set: (v) => {
+    mobilePrefs.value.powerMode = v;
+    saveMobilePrefs(mobilePrefs.value);
+  },
+});
+const showSpectrum = computed<boolean>({
+  get: () => mobilePrefs.value.showSpectrum,
+  set: (v) => {
+    mobilePrefs.value.showSpectrum = v;
+    saveMobilePrefs(mobilePrefs.value);
+  },
+});
+const bgEngine = computed<PlayerBgRenderer>({
+  get: () => mobilePrefs.value.bgEngine,
+  set: (v) => {
+    mobilePrefs.value.bgEngine = v;
+    saveMobilePrefs(mobilePrefs.value);
+  },
+});
 
 const useWebglBg = computed(() => powerMode.value !== "eco" && playerExpanded.value);
 const bgFps = computed(() => (powerMode.value === "vivid" ? 30 : 12));
@@ -158,9 +188,27 @@ const amllRef = ref<InstanceType<typeof AMLLLyrics> | null>(null);
 const lyricLines = shallowRef<LyricLine[]>([]);
 const lyricSourceLabel = ref("");
 const matchingLyric = ref(false);
-const showTranslation = ref(true);
-const showRomanization = ref(true);
-const enableLyricBlur = ref(powerMode.value === "vivid");
+const showTranslation = computed<boolean>({
+  get: () => mobilePrefs.value.showTranslation,
+  set: (v) => {
+    mobilePrefs.value.showTranslation = v;
+    saveMobilePrefs(mobilePrefs.value);
+  },
+});
+const showRomanization = computed<boolean>({
+  get: () => mobilePrefs.value.showRomanization,
+  set: (v) => {
+    mobilePrefs.value.showRomanization = v;
+    saveMobilePrefs(mobilePrefs.value);
+  },
+});
+const enableLyricBlur = computed<boolean>({
+  get: () => mobilePrefs.value.enableLyricBlur,
+  set: (v) => {
+    mobilePrefs.value.enableLyricBlur = v;
+    saveMobilePrefs(mobilePrefs.value);
+  },
+});
 const originalLyricSnapshot = ref<LyricSnapshot | null>(null);
 const lyricRollbackStack = ref<LyricSnapshot[]>([]);
 const lyricSearchQuery = ref("");
@@ -176,11 +224,28 @@ const canRestoreOriginalLyric = computed(
 );
 let lastLyricTrackKey = "";
 
-// 设置子页面与 NCM 账号状态
+// 设置子页面、原生播放策略与 NCM 账号状态
 const showSettingsPage = ref(false);
+const settingsSection = ref<SettingsSection>("home");
+const fadeEnabled = ref(true);
+const fadeDurationMs = ref(60);
+const pauseOnDeviceSwitch = ref(true);
+const rememberLastTrack = ref(true);
+const duckOnFocusLoss = ref(true);
 const ncmLoggedIn = ref(false);
 const ncmQuality = ref("lossless");
 const ncmAllowFallback = ref(true);
+const ncmAllowTrial = ref(true);
+const cacheStats = ref<NativeCacheStats>({
+  coverBytes: 0,
+  coverFiles: 0,
+  trackBytes: 0,
+  trackFiles: 0,
+  webBytes: 0,
+  webFiles: 0,
+  totalBytes: 0,
+});
+const appInfo = ref<NativeAppInfo | null>(null);
 const currentQualityInfo = ref<NativeQualityInfo | null>(null);
 const ncmLevelLabel = (key?: string): string => {
   if (!key) return "未知档位";
@@ -195,6 +260,14 @@ const formatBitrateKbps = (br?: number): string =>
 const formatFileSizeMB = (bytes?: number): string =>
   bytes && bytes > 0 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : "";
 const ncmQualityLabel = computed(() => ncmLevelLabel(ncmQuality.value));
+const ncmActualQualityText = computed(() => {
+  const qi = currentQualityInfo.value;
+  if (currentSource.value !== "ncm" || !qi?.actualLevel) return "";
+  const label = ncmLevelLabel(qi.actualLevel);
+  if (qi.isTrial) return `${label}（试听）`;
+  if (qi.degraded) return `${label}（已降级）`;
+  return label;
+});
 const ncmProfile = ref<NcmProfile | null>(null);
 const ncmPlaylists = shallowRef<NcmUserPlaylist[]>([]);
 const loadingAccount = ref(false);
@@ -272,13 +345,20 @@ const libraryViewTitle = computed(() => {
   return "文件夹";
 });
 
+/** 过滤短音频后的可见本地曲库 */
+const visibleLibraryTracks = computed<MobileQueueItem[]>(() => {
+  const minSec = mobilePrefs.value.minDurationMs / 1000;
+  if (minSec <= 0) return libraryTracks.value;
+  return libraryTracks.value.filter((t) => !t.duration || t.duration >= minSec);
+});
+
 /** 构造曲库分组 */
 const buildGroups = (mode: Exclude<LibraryView, "songs">) => {
   const map = new Map<
     string,
     { key: string; title: string; subtitle: string; coverUrl: string; tracks: MobileQueueItem[] }
   >();
-  for (const t of libraryTracks.value) {
+  for (const t of visibleLibraryTracks.value) {
     let key = "";
     let groupTitle = "";
     let subtitle = "";
@@ -446,11 +526,12 @@ const scheduleLyricReturn = (): void => {
   if (lyricLines.value.length === 0) return;
   clearLyricReturnTimer();
   showReturnToCurrent.value = true;
-  if (isTouchingLyrics) return;
+  const delayMs = mobilePrefs.value.lyricReturnDelayMs;
+  if (isTouchingLyrics || delayMs <= 0) return;
   lyricReturnTimer = setTimeout(() => {
     lyricReturnTimer = null;
     if (!isTouchingLyrics) returnToCurrentLyric();
-  }, LYRIC_RETURN_DELAY_MS);
+  }, delayMs);
 };
 
 const onLyricTouchStart = (): void => {
@@ -485,15 +566,23 @@ const syncFftActive = (): void => {
 };
 
 const applyPowerMode = (mode: PowerMode): void => {
-  powerMode.value = mode;
-  try {
-    localStorage.setItem(POWER_MODE_KEY, mode);
-  } catch {
-    // 忽略
-  }
-  showSpectrum.value = mode === "vivid";
-  enableLyricBlur.value = mode === "vivid";
+  mobilePrefs.value.powerMode = mode;
+  mobilePrefs.value.showSpectrum = mode === "vivid";
+  mobilePrefs.value.enableLyricBlur = mode === "vivid";
+  saveMobilePrefs(mobilePrefs.value);
   syncFftActive();
+};
+
+const patchMobilePref = (key: keyof MobilePrefs, value: MobilePrefs[keyof MobilePrefs]): void => {
+  mobilePrefs.value = {
+    ...mobilePrefs.value,
+    [key]: value,
+  };
+  saveMobilePrefs(mobilePrefs.value);
+  syncPrefsToSettingsStore();
+  if (key === "lyricReturnDelayMs" && Number(value) <= 0) {
+    clearLyricReturnTimer();
+  }
 };
 
 const toggleSpectrum = (): void => {
@@ -623,9 +712,24 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
     }
   }
 
-  if (item && (item.source === "ncm" || item.source === "qm" || item.source === "kg")) {
+  if (!mobilePrefs.value.autoMatchLyric) return;
+  const pref = mobilePrefs.value.lyricSourcePreference;
+
+  if (
+    item &&
+    (item.source === "ncm" || item.source === "qm" || item.source === "kg") &&
+    pref !== "self"
+  ) {
     matchingLyric.value = true;
-    const online = await fetchOnlineLyric(item).catch(() => null);
+    const online =
+      pref === "auto" || pref === item.source
+        ? await fetchOnlineLyric(item).catch(() => null)
+        : await matchBestOnlineLyric(
+            meta.title || item.title,
+            meta.artist || item.artist,
+            meta.duration || item.duration || 0,
+            pref,
+          ).catch(() => null);
     matchingLyric.value = false;
     if (trackKey === lastLyricTrackKey && online) {
       applyRawLyric(online.content, online.label, online.format, online.trans, online.roma, {
@@ -635,9 +739,14 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
     return;
   }
 
-  if (meta.title && meta.title !== "未知曲目") {
+  if (meta.title && meta.title !== "未知曲目" && pref !== "self") {
     matchingLyric.value = true;
-    const matched = await matchBestOnlineLyric(meta.title, meta.artist || "", meta.duration || 0).catch(() => null);
+    const matched = await matchBestOnlineLyric(
+      meta.title,
+      meta.artist || "",
+      meta.duration || 0,
+      pref,
+    ).catch(() => null);
     matchingLyric.value = false;
     if (trackKey === lastLyricTrackKey && matched) {
       applyRawLyric(matched.content, matched.label, matched.format, matched.trans, matched.roma, {
@@ -1008,6 +1117,192 @@ const toggleNcmAllowFallback = (): void => {
   showToast(next ? "已开启无权限自动降级" : "已关闭自动降级（无权限将提示）");
 };
 
+const toggleNcmAllowTrial = (): void => {
+  const next = !ncmAllowTrial.value;
+  ncmAllowTrial.value = next;
+  getAndroidBridge()?.setNcmAllowTrial(next);
+  showToast(next ? "已允许播放试听片段" : "已关闭试听片段播放");
+};
+
+const updateFadeConfig = (enabled: boolean, durationMs: number): void => {
+  fadeEnabled.value = enabled;
+  fadeDurationMs.value = Math.max(0, Math.min(600, Math.round(durationMs)));
+  getAndroidBridge()?.setFadeConfig(fadeEnabled.value, fadeDurationMs.value);
+};
+
+const togglePauseOnDeviceSwitch = (): void => {
+  const next = !pauseOnDeviceSwitch.value;
+  pauseOnDeviceSwitch.value = next;
+  getAndroidBridge()?.setPauseOnDeviceSwitch(next);
+  showToast(next ? "断开耳机或蓝牙时将自动暂停" : "已关闭断开设备自动暂停");
+};
+
+const toggleRememberLastTrack = (): void => {
+  const next = !rememberLastTrack.value;
+  rememberLastTrack.value = next;
+  getAndroidBridge()?.setRememberLastTrack(next);
+  showToast(next ? "已开启记住上次曲目与进度" : "已关闭记住上次曲目与进度");
+};
+
+const toggleDuckOnFocusLoss = (): void => {
+  const next = !duckOnFocusLoss.value;
+  duckOnFocusLoss.value = next;
+  getAndroidBridge()?.setDuckOnFocusLoss(next);
+  showToast(next ? "短暂失焦时将降低音量" : "短暂失焦时将直接暂停");
+};
+
+const playTrackByBehavior = (
+  items: MobileQueueItem[],
+  startIndex: number,
+  context: "list" | "search",
+): void => {
+  const target = items[startIndex];
+  if (!target) return;
+  const behavior =
+    context === "search"
+      ? mobilePrefs.value.searchPlayBehavior
+      : mobilePrefs.value.songListPlayBehavior;
+  if (behavior === "current") {
+    playTrackList([target], 0, true);
+    return;
+  }
+  playTrackList(items, startIndex, true);
+};
+
+const refreshCacheStats = (): void => {
+  const raw = getAndroidBridge()?.getCacheStats();
+  if (!raw) return;
+  try {
+    cacheStats.value = JSON.parse(raw) as NativeCacheStats;
+  } catch {
+    // 忽略异常
+  }
+};
+
+const handleClearCache = (target: "covers" | "tracks" | "webview" | "all"): void => {
+  const raw = getAndroidBridge()?.clearCache(target);
+  if (raw) {
+    try {
+      cacheStats.value = JSON.parse(raw) as NativeCacheStats;
+    } catch {
+      // 忽略异常
+    }
+  }
+  const label =
+    target === "covers"
+      ? "封面缓存"
+      : target === "tracks"
+        ? "临时音频缓存"
+        : target === "webview"
+          ? "WebView 缓存"
+          : "全部缓存";
+  showToast(`已清理${label}（剩余 ${formatBytes(cacheStats.value.totalBytes)}）`);
+};
+
+const handleClearLibraryIndex = (): void => {
+  libraryTracks.value = [];
+  try {
+    localStorage.removeItem(LIBRARY_CACHE_KEY);
+  } catch {
+    // 忽略
+  }
+  showToast("已清除本地曲库索引，可随时重新扫描");
+};
+
+const handleExportPrefs = async (): Promise<void> => {
+  const payload = JSON.stringify(
+    {
+      mobilePrefs: mobilePrefs.value,
+      ncmQuality: ncmQuality.value,
+      ncmAllowFallback: ncmAllowFallback.value,
+      ncmAllowTrial: ncmAllowTrial.value,
+      fadeEnabled: fadeEnabled.value,
+      fadeDurationMs: fadeDurationMs.value,
+      pauseOnDeviceSwitch: pauseOnDeviceSwitch.value,
+      rememberLastTrack: rememberLastTrack.value,
+      duckOnFocusLoss: duckOnFocusLoss.value,
+    },
+    null,
+    2,
+  );
+  try {
+    await navigator.clipboard.writeText(payload);
+    showToast("设置 JSON 已复制到剪贴板");
+  } catch {
+    showToast("复制失败，请检查剪贴板权限");
+  }
+};
+
+const handleImportPrefs = (rawJson: string): void => {
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      mobilePrefs?: Partial<MobilePrefs>;
+      ncmQuality?: string;
+      ncmAllowFallback?: boolean;
+      ncmAllowTrial?: boolean;
+      fadeEnabled?: boolean;
+      fadeDurationMs?: number;
+      pauseOnDeviceSwitch?: boolean;
+      rememberLastTrack?: boolean;
+      duckOnFocusLoss?: boolean;
+    };
+    if (parsed.mobilePrefs) {
+      mobilePrefs.value = { ...createDefaultMobilePrefs(), ...parsed.mobilePrefs };
+      saveMobilePrefs(mobilePrefs.value);
+      syncPrefsToSettingsStore();
+      syncFftActive();
+    }
+    if (typeof parsed.ncmQuality === "string" && parsed.ncmQuality) {
+      selectNcmQuality(parsed.ncmQuality);
+    }
+    if (typeof parsed.ncmAllowFallback === "boolean") {
+      ncmAllowFallback.value = parsed.ncmAllowFallback;
+      getAndroidBridge()?.setNcmAllowFallback(parsed.ncmAllowFallback);
+    }
+    if (typeof parsed.ncmAllowTrial === "boolean") {
+      ncmAllowTrial.value = parsed.ncmAllowTrial;
+      getAndroidBridge()?.setNcmAllowTrial(parsed.ncmAllowTrial);
+    }
+    if (typeof parsed.fadeEnabled === "boolean" && typeof parsed.fadeDurationMs === "number") {
+      updateFadeConfig(parsed.fadeEnabled, parsed.fadeDurationMs);
+    }
+    if (typeof parsed.pauseOnDeviceSwitch === "boolean") {
+      pauseOnDeviceSwitch.value = parsed.pauseOnDeviceSwitch;
+      getAndroidBridge()?.setPauseOnDeviceSwitch(parsed.pauseOnDeviceSwitch);
+    }
+    if (typeof parsed.rememberLastTrack === "boolean") {
+      rememberLastTrack.value = parsed.rememberLastTrack;
+      getAndroidBridge()?.setRememberLastTrack(parsed.rememberLastTrack);
+    }
+    if (typeof parsed.duckOnFocusLoss === "boolean") {
+      duckOnFocusLoss.value = parsed.duckOnFocusLoss;
+      getAndroidBridge()?.setDuckOnFocusLoss(parsed.duckOnFocusLoss);
+    }
+    showToast("已导入并应用设置备份");
+  } catch {
+    showToast("JSON 格式无效，导入失败");
+  }
+};
+
+const handleResetPrefs = (): void => {
+  mobilePrefs.value = createDefaultMobilePrefs();
+  saveMobilePrefs(mobilePrefs.value);
+  syncPrefsToSettingsStore();
+  syncFftActive();
+  updateFadeConfig(true, 60);
+  pauseOnDeviceSwitch.value = true;
+  rememberLastTrack.value = true;
+  duckOnFocusLoss.value = true;
+  ncmAllowFallback.value = true;
+  ncmAllowTrial.value = true;
+  getAndroidBridge()?.setPauseOnDeviceSwitch(true);
+  getAndroidBridge()?.setRememberLastTrack(true);
+  getAndroidBridge()?.setDuckOnFocusLoss(true);
+  getAndroidBridge()?.setNcmAllowFallback(true);
+  getAndroidBridge()?.setNcmAllowTrial(true);
+  showToast("已恢复默认设置");
+};
+
 const skipPrev = (): void => {
   loadingTrack.value = true;
   lastLyricTrackKey = "";
@@ -1189,17 +1484,23 @@ const toggleNormalization = (): void => {
   getAndroidBridge()?.setNormalizationEnabled(next);
 };
 
-const updateSpeed = (e: Event): void => {
-  const val = Number((e.target as HTMLInputElement).value);
+const setSpeedValue = (val: number): void => {
   speed.value = val;
   syncPlaybackSpeed(val);
   getAndroidBridge()?.setSpeed(val);
 };
 
-const updatePitch = (e: Event): void => {
-  const val = Number((e.target as HTMLInputElement).value);
+const setPitchValue = (val: number): void => {
   pitch.value = val;
   getAndroidBridge()?.setPitch(val);
+};
+
+const updateSpeed = (e: Event): void => {
+  setSpeedValue(Number((e.target as HTMLInputElement).value));
+};
+
+const updatePitch = (e: Event): void => {
+  setPitchValue(Number((e.target as HTMLInputElement).value));
 };
 
 /** 轻量 Canvas 频谱动画循环（仅全屏+播放+开启频谱时运行） */
@@ -1278,6 +1579,10 @@ const handleBackPressed = (): boolean => {
   }
   if (activeTab.value === "account") {
     if (showSettingsPage.value) {
+      if (settingsSection.value !== "home") {
+        settingsSection.value = "home";
+        return true;
+      }
       showSettingsPage.value = false;
       return true;
     }
@@ -1368,6 +1673,13 @@ onMounted(() => {
         ncmLoggedIn?: boolean;
         ncmQuality?: string;
         ncmAllowFallback?: boolean;
+        ncmAllowTrial?: boolean;
+        fadeEnabled?: boolean;
+        fadeDuration?: number;
+        pauseOnDeviceSwitch?: boolean;
+        rememberLastTrack?: boolean;
+        duckOnFocusLoss?: boolean;
+        appInfo?: NativeAppInfo;
         track?: NativeTrackMeta | null;
         queue?: NativeQueueState | null;
         state?: NativePlaybackState | null;
@@ -1383,6 +1695,25 @@ onMounted(() => {
       if (typeof parsed.ncmAllowFallback === "boolean") {
         ncmAllowFallback.value = parsed.ncmAllowFallback;
       }
+      if (typeof parsed.ncmAllowTrial === "boolean") {
+        ncmAllowTrial.value = parsed.ncmAllowTrial;
+      }
+      if (typeof parsed.fadeEnabled === "boolean") {
+        fadeEnabled.value = parsed.fadeEnabled;
+      }
+      if (typeof parsed.fadeDuration === "number") {
+        fadeDurationMs.value = parsed.fadeDuration;
+      }
+      if (typeof parsed.pauseOnDeviceSwitch === "boolean") {
+        pauseOnDeviceSwitch.value = parsed.pauseOnDeviceSwitch;
+      }
+      if (typeof parsed.rememberLastTrack === "boolean") {
+        rememberLastTrack.value = parsed.rememberLastTrack;
+      }
+      if (typeof parsed.duckOnFocusLoss === "boolean") {
+        duckOnFocusLoss.value = parsed.duckOnFocusLoss;
+      }
+      if (parsed.appInfo) appInfo.value = parsed.appInfo;
       if (parsed.ncmLoggedIn) {
         ncmLoggedIn.value = true;
         void loadNcmAccountData();
@@ -1394,6 +1725,7 @@ onMounted(() => {
       console.warn("[mobile] 解析初始状态失败:", err);
     }
   }
+  refreshCacheStats();
 
   if (hasAudioPermission.value && libraryTracks.value.length === 0) {
     scanning.value = true;
@@ -1420,7 +1752,13 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="am-shell">
+  <div
+    class="am-shell"
+    :class="{
+      'compact-list': mobilePrefs.songListStyle === 'compact',
+      'reduce-motion': mobilePrefs.reduceMotion,
+    }"
+  >
     <!-- 主内容滚动视图 -->
     <div
       class="am-viewport"
@@ -1471,7 +1809,7 @@ onUnmounted(() => {
               :key="item.id"
               class="am-track-row"
               :class="{ current: currentQueueItem?.id === item.id }"
-              @click="playTrackList(activeGroupTracks, idx)"
+              @click="playTrackByBehavior(activeGroupTracks, idx, 'list')"
             >
               <span class="am-track-num">{{ idx + 1 }}</span>
               <div class="am-track-body">
@@ -1503,27 +1841,27 @@ onUnmounted(() => {
 
           <!-- 全部歌曲 -->
           <template v-if="libraryView === 'songs'">
-            <div v-if="libraryTracks.length > 0" class="am-action-pair inline">
-              <button class="am-tint-btn" @click="playTrackList(libraryTracks, 0)">
+            <div v-if="visibleLibraryTracks.length > 0" class="am-action-pair inline">
+              <button class="am-tint-btn" @click="playTrackList(visibleLibraryTracks, 0)">
                 <MobileIcon name="play" :size="16" />
                 <span>播放</span>
               </button>
-              <button class="am-tint-btn" @click="playShuffledList(libraryTracks)">
+              <button class="am-tint-btn" @click="playShuffledList(visibleLibraryTracks)">
                 <MobileIcon name="shuffle" :size="16" />
                 <span>随机</span>
               </button>
             </div>
-            <div v-if="libraryTracks.length === 0 && !scanning" class="am-empty">
+            <div v-if="visibleLibraryTracks.length === 0 && !scanning" class="am-empty">
               <p>还没有本地歌曲</p>
               <button class="am-solid-btn" @click="triggerScan">扫描本地音乐</button>
             </div>
             <div v-else class="am-list">
               <div
-                v-for="(item, idx) in libraryTracks"
+                v-for="(item, idx) in visibleLibraryTracks"
                 :key="item.id"
                 class="am-track-row"
                 :class="{ current: currentQueueItem?.id === item.id }"
-                @click="playTrackList(libraryTracks, idx)"
+                @click="playTrackByBehavior(visibleLibraryTracks, idx, 'list')"
               >
                 <div class="am-row-art">
                   <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
@@ -1604,7 +1942,7 @@ onUnmounted(() => {
               <span class="am-cat-icon"><MobileIcon name="music" :size="21" /></span>
               <span class="am-cat-body">
                 <span class="am-cat-label">歌曲</span>
-                <span class="am-cat-count">{{ libraryTracks.length || "" }}</span>
+                <span class="am-cat-count">{{ visibleLibraryTracks.length || "" }}</span>
                 <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
               </span>
             </button>
@@ -1723,7 +2061,7 @@ onUnmounted(() => {
               :key="item.id"
               class="am-track-row"
               :class="{ current: currentQueueItem?.id === item.id }"
-              @click="playTrackList(activePlaylistTracks, idx)"
+              @click="playTrackByBehavior(activePlaylistTracks, idx, 'list')"
             >
               <div class="am-row-art">
                 <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
@@ -1866,7 +2204,7 @@ onUnmounted(() => {
             :key="item.id"
             class="am-track-row"
             :class="{ current: currentQueueItem?.id === item.id }"
-            @click="playTrackList(searchResults, idx)"
+            @click="playTrackByBehavior(searchResults, idx, 'search')"
           >
             <div class="am-row-art">
               <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
@@ -1885,137 +2223,58 @@ onUnmounted(() => {
 
       <!-- ==================== Tab 4: 我的（NCM 账号 + 喜欢 + 歌单 + 设置入口） ==================== -->
       <section v-else class="am-page">
-        <!-- 二级页面：设置 -->
+        <!-- 二级页面：重构后的 Apple Music 风格设置 -->
         <template v-if="showSettingsPage">
-          <div class="am-nav-bar">
-            <button class="am-nav-back" @click="showSettingsPage = false">
-              <MobileIcon name="back" :size="20" />
-              <span>我的</span>
-            </button>
-          </div>
-          <h1 class="am-large-title sub">设置</h1>
-
-          <div class="am-group-label">渲染与功耗</div>
-          <div class="am-inset-group">
-            <div class="am-group-pad">
-              <div class="am-segmented inside">
-                <button
-                  class="am-seg-item"
-                  :class="{ active: powerMode === 'eco' }"
-                  @click="applyPowerMode('eco')"
-                >
-                  省电
-                </button>
-                <button
-                  class="am-seg-item"
-                  :class="{ active: powerMode === 'balanced' }"
-                  @click="applyPowerMode('balanced')"
-                >
-                  均衡
-                </button>
-                <button
-                  class="am-seg-item"
-                  :class="{ active: powerMode === 'vivid' }"
-                  @click="applyPowerMode('vivid')"
-                >
-                  流畅
-                </button>
-              </div>
-            </div>
-            <div class="am-table-row" @click="toggleSpectrum">
-              <span class="am-table-label">底部频谱可视化</span>
-              <span class="ios-switch" :class="{ on: showSpectrum }" />
-            </div>
-            <div class="am-table-row" @click="settings.lyric.useAMSpring = !settings.lyric.useAMSpring">
-              <span class="am-table-label">AMLL 弹簧动画</span>
-              <span class="ios-switch" :class="{ on: settings.lyric.useAMSpring }" />
-            </div>
-            <div class="am-table-row last" @click="enableLyricBlur = !enableLyricBlur">
-              <span class="am-table-label">歌词景深模糊</span>
-              <span class="ios-switch" :class="{ on: enableLyricBlur }" />
-            </div>
-          </div>
-          <p class="am-group-footer">省电模式停用动态背景与 FFT 频谱，显著降低发热与耗电</p>
-
-          <div class="am-group-label">Rust 音频引擎</div>
-          <div class="am-inset-group">
-            <div class="am-table-row" @click="toggleNormalization">
-              <span class="am-table-label">音量均衡</span>
-              <span class="ios-switch" :class="{ on: normalizationEnabled }" />
-            </div>
-            <div class="am-table-row" @click="toggleEq">
-              <span class="am-table-label">均衡器</span>
-              <span class="ios-switch" :class="{ on: eqEnabled }" />
-            </div>
-            <div class="am-group-pad">
-              <div class="am-preset-strip">
-                <button
-                  v-for="preset in EQ_PRESETS"
-                  :key="preset.name"
-                  class="am-preset-pill"
-                  @click="applyEqPreset(preset.gains)"
-                >
-                  {{ preset.name }}
-                </button>
-              </div>
-            </div>
-            <div class="am-slider-row">
-              <div class="am-slider-head">
-                <span>播放倍速</span>
-                <span class="am-slider-val">{{ speed.toFixed(2) }}×</span>
-              </div>
-              <input type="range" class="ios-range" min="0.5" max="2" step="0.05" :value="speed" @input="updateSpeed" />
-            </div>
-            <div class="am-slider-row last">
-              <div class="am-slider-head">
-                <span>音高变调</span>
-                <span class="am-slider-val">{{ pitch > 0 ? `+${pitch}` : pitch }} 半音</span>
-              </div>
-              <input type="range" class="ios-range" min="-12" max="12" step="1" :value="pitch" @input="updatePitch" />
-            </div>
-          </div>
-
-          <div class="am-group-label">在线音质</div>
-          <div class="am-inset-group">
-            <button class="am-table-row btn" @click="activeDrawer = 'quality'">
-              <span class="am-table-label">NCM 目标音质</span>
-              <span class="am-row-right-val">
-                <span>{{ ncmQualityLabel }}</span>
-                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-              </span>
-            </button>
-            <div class="am-table-row last" @click="toggleNcmAllowFallback">
-              <span class="am-table-label">无权限时自动降级</span>
-              <span class="ios-switch" :class="{ on: ncmAllowFallback }" />
-            </div>
-          </div>
-          <p class="am-group-footer">
-            {{
-              ncmAllowFallback
-                ? "开启后，账号无所选档位权限时会自动向下回退并提示实际播放档位"
-                : "关闭后，若账号无所选档位权限将直接提示，不再静默降级"
-            }}
-          </p>
-
-          <div class="am-group-label">资料库与工具</div>
-          <div class="am-inset-group">
-            <button class="am-table-row btn" @click="triggerScan">
-              <span class="am-table-label red">重新扫描本地音乐</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-            </button>
-            <button class="am-table-row btn" @click="handlePickAudio">
-              <span class="am-table-label">导入单个音频文件</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-            </button>
-            <button class="am-table-row btn" @click="activeDrawer = 'url'">
-              <span class="am-table-label">播放网络直链</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-            </button>
-            <button class="am-table-row btn last" @click="openLyricSheet">
-              <span class="am-table-label">歌词匹配与管理</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-            </button>
-          </div>
+          <MobileSettings
+            v-model:section="settingsSection"
+            :prefs="mobilePrefs"
+            :fade-enabled="fadeEnabled"
+            :fade-duration-ms="fadeDurationMs"
+            :normalization-enabled="normalizationEnabled"
+            :eq-enabled="eqEnabled"
+            :speed="speed"
+            :pitch="pitch"
+            :pause-on-device-switch="pauseOnDeviceSwitch"
+            :remember-last-track="rememberLastTrack"
+            :duck-on-focus-loss="duckOnFocusLoss"
+            :ncm-logged-in="ncmLoggedIn"
+            :ncm-nickname="ncmProfile?.nickname || ''"
+            :ncm-quality-label="ncmQualityLabel"
+            :ncm-actual-quality-text="ncmActualQualityText"
+            :ncm-allow-fallback="ncmAllowFallback"
+            :ncm-allow-trial="ncmAllowTrial"
+            :library-count="libraryTracks.length"
+            :cache-stats="cacheStats"
+            :app-info="appInfo"
+            @exit="showSettingsPage = false; settingsSection = 'home'"
+            @apply-power-mode="applyPowerMode"
+            @toggle-spectrum="toggleSpectrum"
+            @patch-pref="patchMobilePref"
+            @update-fade="updateFadeConfig"
+            @toggle-normalization="toggleNormalization"
+            @toggle-eq="toggleEq"
+            @open-dsp="activeDrawer = 'dsp'"
+            @update-speed="setSpeedValue"
+            @update-pitch="setPitchValue"
+            @toggle-pause-device="togglePauseOnDeviceSwitch"
+            @toggle-remember-track="toggleRememberLastTrack"
+            @toggle-duck-focus="toggleDuckOnFocusLoss"
+            @open-quality="activeDrawer = 'quality'"
+            @toggle-ncm-fallback="toggleNcmAllowFallback"
+            @toggle-ncm-trial="toggleNcmAllowTrial"
+            @open-login="openNcmWebLogin"
+            @open-cookie="activeDrawer = 'cookie'"
+            @open-lyric-sheet="openLyricSheet"
+            @scan-local="triggerScan"
+            @pick-audio="handlePickAudio"
+            @open-url="activeDrawer = 'url'"
+            @refresh-cache="refreshCacheStats"
+            @clear-cache="handleClearCache"
+            @clear-library-index="handleClearLibraryIndex"
+            @export-prefs="handleExportPrefs"
+            @import-prefs="handleImportPrefs"
+            @reset-prefs="handleResetPrefs"
+          />
         </template>
 
         <!-- 二级页面：我的歌单 / 每日推荐详情 -->
@@ -2064,7 +2323,7 @@ onUnmounted(() => {
               :key="item.id"
               class="am-track-row"
               :class="{ current: currentQueueItem?.id === item.id }"
-              @click="playTrackList(accountPlaylistTracks, idx)"
+              @click="playTrackByBehavior(accountPlaylistTracks, idx, 'list')"
             >
               <div class="am-row-art">
                 <img v-if="item.coverUrl" :src="item.coverUrl" loading="lazy" alt="" />
@@ -2095,7 +2354,15 @@ onUnmounted(() => {
               >
                 <MobileIcon name="refresh" :size="20" />
               </button>
-              <button class="am-icon-red-btn" title="设置" @click="showSettingsPage = true">
+              <button
+                class="am-icon-red-btn"
+                title="设置"
+                @click="
+                  settingsSection = 'home';
+                  showSettingsPage = true;
+                  refreshCacheStats();
+                "
+              >
                 <MobileIcon name="settings" :size="21" />
               </button>
             </div>
@@ -2358,9 +2625,13 @@ onUnmounted(() => {
                 ref="amllRef"
                 :lyric-lines="lyricLines"
                 :playing="isPlaying"
-                :align-position="0.34"
+                :align-position="mobilePrefs.alignPosition"
+                :word-fade-width="mobilePrefs.wordFadeWidth"
+                :hide-passed-lines="mobilePrefs.hidePassedLines"
+                :bg-always-below="mobilePrefs.bgAlwaysBelow"
                 :enable-blur="enableLyricBlur"
                 :show-translation="showTranslation"
+                :show-ruby="mobilePrefs.showRuby"
                 :show-romanization="showRomanization"
                 :show-word-romanization="showRomanization"
                 :initial-time="positionMs"
@@ -2422,7 +2693,20 @@ onUnmounted(() => {
                   {{ qualityBadgeText || ncmQualityLabel }}
                   <span v-if="currentSource === 'ncm'" class="am-pill-caret">▾</span>
                 </button>
-                <span>-{{ formatTime(remainingMs) }}</span>
+                <span
+                  @click="
+                    patchMobilePref(
+                      'timeFormat',
+                      mobilePrefs.timeFormat === 'remaining' ? 'duration' : 'remaining',
+                    )
+                  "
+                >
+                  {{
+                    mobilePrefs.timeFormat === "remaining"
+                      ? `-${formatTime(remainingMs)}`
+                      : formatTime(durationMs)
+                  }}
+                </span>
               </div>
             </div>
 
@@ -2739,7 +3023,7 @@ onUnmounted(() => {
       </div>
 
       <div class="am-inset-group compact">
-        <div class="am-table-row last" @click="toggleNcmAllowFallback">
+        <div class="am-table-row" @click="toggleNcmAllowFallback">
           <div class="am-quality-item-text">
             <span class="am-table-label">无权限时自动降级</span>
             <span class="am-quality-desc">
@@ -2747,6 +3031,15 @@ onUnmounted(() => {
             </span>
           </div>
           <span class="ios-switch" :class="{ on: ncmAllowFallback }" />
+        </div>
+        <div class="am-table-row last" @click="toggleNcmAllowTrial">
+          <div class="am-quality-item-text">
+            <span class="am-table-label">允许播放试听片段</span>
+            <span class="am-quality-desc">
+              {{ ncmAllowTrial ? "仅提供试听时仍允许播放" : "遇到试听片段直接提示并跳过" }}
+            </span>
+          </div>
+          <span class="ios-switch" :class="{ on: ncmAllowTrial }" />
         </div>
       </div>
 
@@ -5184,5 +5477,35 @@ button {
   background: rgba(255, 159, 10, 0.22);
   color: #ffd080;
   vertical-align: middle;
+}
+
+/* 设置项：紧凑列表密度 */
+.am-shell.compact-list .am-track-row {
+  padding-top: 6px;
+  padding-bottom: 6px;
+  min-height: 48px;
+}
+
+.am-shell.compact-list .am-row-art {
+  width: 38px;
+  height: 38px;
+  border-radius: 6px;
+}
+
+.am-shell.compact-list .am-track-title {
+  font-size: 14px;
+}
+
+.am-shell.compact-list .am-track-sub {
+  font-size: 12px;
+}
+
+/* 设置项：减少动态效果 */
+.am-shell.reduce-motion *,
+.am-shell.reduce-motion *::before,
+.am-shell.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
 }
 </style>

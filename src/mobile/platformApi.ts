@@ -449,29 +449,34 @@ export const fetchOnlineLyric = async (item: MobileQueueItem): Promise<OnlineLyr
 };
 
 /**
- * 为本地/任意曲目自动在线匹配最佳逐字歌词（NCM YRC → QM QRC → KG KRC）
+ * 为本地/任意曲目自动在线匹配最佳逐字歌词（支持按偏好平台过滤或自动择优）
  */
 export const matchBestOnlineLyric = async (
   title: string,
   artist: string,
   _durationSec: number,
+  preference: "auto" | OnlinePlatform | "self" = "auto",
 ): Promise<OnlineLyricResult | null> => {
+  if (preference === "self") return null;
   const kw = [title, artist === "未知歌手" ? "" : artist].filter(Boolean).join(" ").trim();
   if (!kw) return null;
 
-  const [ncmList, qmList, kgList] = await Promise.all([
-    searchNcm(kw, 3).catch(() => []),
-    searchQm(kw, 3).catch(() => []),
-    searchKg(kw, 3).catch(() => []),
-  ]);
+  const platforms: OnlinePlatform[] =
+    preference === "auto" ? ["ncm", "qm", "kg"] : [preference];
+  const tasks = platforms.map(async (plat) => {
+    if (plat === "ncm") {
+      const list = await searchNcm(kw, 3).catch(() => []);
+      return list[0] ? fetchNcmLyric(list[0].songId || "").catch(() => null) : null;
+    }
+    if (plat === "qm") {
+      const list = await searchQm(kw, 3).catch(() => []);
+      return list[0] ? fetchQmLyric(list[0]).catch(() => null) : null;
+    }
+    const list = await searchKg(kw, 3).catch(() => []);
+    return list[0] ? fetchKgLyric(list[0]).catch(() => null) : null;
+  });
 
-  // 依次优先尝试逐字歌词
-  const attempts: Array<Promise<OnlineLyricResult | null>> = [];
-  if (ncmList[0]) attempts.push(fetchNcmLyric(ncmList[0].songId || "").catch(() => null));
-  if (qmList[0]) attempts.push(fetchQmLyric(qmList[0]).catch(() => null));
-  if (kgList[0]) attempts.push(fetchKgLyric(kgList[0]).catch(() => null));
-
-  const results = (await Promise.all(attempts)).filter((r): r is OnlineLyricResult => !!r);
+  const results = (await Promise.all(tasks)).filter((r): r is OnlineLyricResult => !!r);
   if (results.length === 0) return null;
 
   const score = (r: OnlineLyricResult) =>

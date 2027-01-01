@@ -61,6 +61,10 @@ object PlatformHttp {
     @Volatile
     var ncmAllowFallback: Boolean = true
 
+    /** 无完整播放权限时是否允许回退到 30 秒试听片段 */
+    @Volatile
+    var ncmAllowTrial: Boolean = true
+
     private val NCM_QUALITY_ORDER = listOf("jymaster", "jyeffect", "hires", "lossless", "exhigh", "standard")
 
     fun ncmLevelLabel(level: String): String = when (level.lowercase()) {
@@ -272,12 +276,20 @@ object PlatformHttp {
                         source = "v1",
                     )
                     if (!isTrial) return resolved
-                    if (trialFallback == null) trialFallback = resolved
+                    if (ncmAllowTrial && trialFallback == null) trialFallback = resolved
                 } catch (_: Exception) {
                     // 尝试下一档音质
                 }
             }
-            if (trialFallback != null) return trialFallback
+            if (ncmAllowTrial && trialFallback != null) return trialFallback
+            if (!ncmAllowTrial && !allowFallback) {
+                val hint = if (rejectedActualLevel.isNotBlank()) {
+                    "当前账号无法播放「${ncmLevelLabel(targetQuality)}」（服务端仅返回「${ncmLevelLabel(rejectedActualLevel)}」），可开启自动降级或切换音质"
+                } else {
+                    "当前账号无「${ncmLevelLabel(targetQuality)}」完整版播放权限（已关闭试听）"
+                }
+                return ResolvedPlayUrl(url = "", requestedLevel = targetQuality, source = "v1", error = hint)
+            }
             if (!allowFallback) {
                 val hint = if (rejectedActualLevel.isNotBlank()) {
                     "当前账号无法播放「${ncmLevelLabel(targetQuality)}」（服务端仅返回「${ncmLevelLabel(rejectedActualLevel)}」），可开启自动降级或切换音质"
@@ -285,6 +297,14 @@ object PlatformHttp {
                     "当前账号无「${ncmLevelLabel(targetQuality)}」播放权限，可开启自动降级或切换音质"
                 }
                 return ResolvedPlayUrl(url = "", requestedLevel = targetQuality, source = "v1", error = hint)
+            }
+            if (!ncmAllowTrial) {
+                return ResolvedPlayUrl(
+                    url = "",
+                    requestedLevel = targetQuality,
+                    source = "v1",
+                    error = "当前曲目仅提供试听片段（已在设置中关闭试听播放）"
+                )
             }
         }
         return ResolvedPlayUrl(

@@ -180,6 +180,7 @@ class MainActivity : AppCompatActivity() {
         PlatformHttp.ncmCookie = loadSavedNcmCookie()
         PlatformHttp.ncmQuality = loadSavedNcmQuality()
         PlatformHttp.ncmAllowFallback = loadSavedNcmAllowFallback()
+        PlatformHttp.ncmAllowTrial = loadSavedNcmAllowTrial()
         requestNotificationPermissionIfNeeded()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -493,6 +494,79 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
+    private fun loadSavedNcmAllowTrial(): Boolean {
+        val prefs = getSharedPreferences("splayer_auth", Context.MODE_PRIVATE)
+        return prefs.getBoolean("ncm_allow_trial", true)
+    }
+
+    private fun saveNcmAllowTrial(enabled: Boolean) {
+        PlatformHttp.ncmAllowTrial = enabled
+        getSharedPreferences("splayer_auth", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("ncm_allow_trial", enabled)
+            .apply()
+    }
+
+    private fun dirStats(dir: File): Pair<Long, Int> {
+        if (!dir.exists()) return 0L to 0
+        var bytes = 0L
+        var count = 0
+        dir.walkTopDown().forEach { f ->
+            if (f.isFile) {
+                bytes += f.length()
+                count++
+            }
+        }
+        return bytes to count
+    }
+
+    private fun clearDirContents(dir: File) {
+        if (!dir.exists()) return
+        dir.listFiles()?.forEach { child ->
+            runCatching { child.deleteRecursively() }
+        }
+    }
+
+    private fun buildCacheStatsJson(): JSONObject {
+        val coversDir = File(cacheDir, "covers")
+        val tracksDir = File(cacheDir, "tracks")
+        val (coverBytes, coverFiles) = dirStats(coversDir)
+        val (trackBytes, trackFiles) = dirStats(tracksDir)
+        val (totalBytes, totalFiles) = dirStats(cacheDir)
+        val webBytes = (totalBytes - coverBytes - trackBytes).coerceAtLeast(0L)
+        val webFiles = (totalFiles - coverFiles - trackFiles).coerceAtLeast(0)
+        return JSONObject().apply {
+            put("coverBytes", coverBytes)
+            put("coverFiles", coverFiles)
+            put("trackBytes", trackBytes)
+            put("trackFiles", trackFiles)
+            put("webBytes", webBytes)
+            put("webFiles", webFiles)
+            put("totalBytes", totalBytes)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildAppInfoJson(): JSONObject {
+        val pkgInfo = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkgInfo?.longVersionCode ?: 1L
+        } else {
+            (pkgInfo?.versionCode ?: 1).toLong()
+        }
+        val meta = playbackService?.getCurrentMetadata()
+        return JSONObject().apply {
+            put("versionName", pkgInfo?.versionName ?: "0.1.0-alpha")
+            put("versionCode", versionCode)
+            put("rustEngineLoaded", top.imsyy.splayer.android.audio.NativeAudioEngine.isLoaded)
+            put("androidVersion", Build.VERSION.RELEASE ?: "")
+            put("sdkInt", Build.VERSION.SDK_INT)
+            put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("outputSampleRate", meta?.outputSampleRate ?: 0)
+            put("outputChannels", meta?.outputChannels ?: 0)
+        }
+    }
+
     private fun saveNcmCookie(raw: String) {
         val cleaned = raw.trim()
         PlatformHttp.ncmCookie = cleaned
@@ -639,8 +713,15 @@ class MainActivity : AppCompatActivity() {
             obj.put("ncmLoggedIn", PlatformHttp.ncmCookie.contains("MUSIC_U="))
             obj.put("ncmQuality", PlatformHttp.ncmQuality)
             obj.put("ncmAllowFallback", PlatformHttp.ncmAllowFallback)
+            obj.put("ncmAllowTrial", PlatformHttp.ncmAllowTrial)
+            obj.put("appInfo", buildAppInfoJson())
             val svc = playbackService
             if (svc != null) {
+                obj.put("fadeEnabled", svc.isFadeEnabled())
+                obj.put("fadeDuration", svc.getFadeDurationMs())
+                obj.put("pauseOnDeviceSwitch", svc.isPauseOnDeviceSwitch())
+                obj.put("rememberLastTrack", svc.isRememberLastTrack())
+                obj.put("duckOnFocusLoss", svc.isDuckOnFocusLoss())
                 svc.getCurrentMetadata()?.let { meta ->
                     val trackJson = meta.toWebJson()
                     val item = svc.getCurrentItem()
@@ -656,8 +737,14 @@ class MainActivity : AppCompatActivity() {
                 }
                 obj.put("queue", svc.getQueueJson())
                 val snap = svc.getSnapshot()
-                val fft = if (snap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
-                obj.put("state", snap.toWebJson(fft))
+                val resumePos = svc.getPendingResumePositionSec()
+                val displaySnap = if (snap.state == "idle" && resumePos != null) {
+                    snap.copy(position = resumePos, duration = svc.getCurrentMetadata()?.duration ?: snap.duration)
+                } else {
+                    snap
+                }
+                val fft = if (displaySnap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
+                obj.put("state", displaySnap.toWebJson(fft))
             }
             return obj.toString()
         }
@@ -907,5 +994,70 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getNcmAllowFallback(): Boolean = PlatformHttp.ncmAllowFallback
+
+        @JavascriptInterface
+        fun setNcmAllowTrial(enabled: Boolean) {
+            saveNcmAllowTrial(enabled)
+        }
+
+        @JavascriptInterface
+        fun getNcmAllowTrial(): Boolean = PlatformHttp.ncmAllowTrial
+
+        @JavascriptInterface
+        fun setFadeConfig(enabled: Boolean, durationMs: Int) {
+            playbackService?.setFadeConfig(enabled, durationMs.toLong())
+        }
+
+        @JavascriptInterface
+        fun setPauseOnDeviceSwitch(enabled: Boolean) {
+            playbackService?.setPauseOnDeviceSwitch(enabled)
+        }
+
+        @JavascriptInterface
+        fun setRememberLastTrack(enabled: Boolean) {
+            playbackService?.setRememberLastTrack(enabled)
+        }
+
+        @JavascriptInterface
+        fun setDuckOnFocusLoss(enabled: Boolean) {
+            playbackService?.setDuckOnFocusLoss(enabled)
+        }
+
+        @JavascriptInterface
+        fun getCacheStats(): String = buildCacheStatsJson().toString()
+
+        @JavascriptInterface
+        fun clearCache(target: String): String {
+            when (target.lowercase()) {
+                "covers" -> clearDirContents(File(cacheDir, "covers"))
+                "tracks" -> {
+                    lastTempTrack = null
+                    clearDirContents(File(cacheDir, "tracks"))
+                }
+                "webview" -> {
+                    uiHandler.post { webView.clearCache(true) }
+                    cacheDir.listFiles()?.forEach { child ->
+                        if (child.name != "covers" && child.name != "tracks") {
+                            runCatching { child.deleteRecursively() }
+                        }
+                    }
+                }
+                "all" -> {
+                    lastTempTrack = null
+                    clearDirContents(File(cacheDir, "covers"))
+                    clearDirContents(File(cacheDir, "tracks"))
+                    uiHandler.post { webView.clearCache(true) }
+                    cacheDir.listFiles()?.forEach { child ->
+                        if (child.name != "covers" && child.name != "tracks") {
+                            runCatching { child.deleteRecursively() }
+                        }
+                    }
+                }
+            }
+            return buildCacheStatsJson().toString()
+        }
+
+        @JavascriptInterface
+        fun getAppInfo(): String = buildAppInfoJson().toString()
     }
 }

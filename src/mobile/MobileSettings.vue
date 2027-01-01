@@ -1,0 +1,1270 @@
+<script setup lang="ts">
+import type { PlayerBgRenderer } from "@/types/settings";
+import MobileIcon from "./MobileIcon.vue";
+import {
+  formatBytes,
+  LYRIC_RETURN_OPTIONS,
+  LYRIC_SOURCE_OPTIONS,
+  SHORT_AUDIO_OPTIONS,
+  type LyricSourcePref,
+  type MobilePrefs,
+  type PowerMode,
+  type SettingsSection,
+} from "./mobileSettings";
+import type { NativeAppInfo, NativeCacheStats } from "./androidBridge";
+
+const props = defineProps<{
+  prefs: MobilePrefs;
+  section: SettingsSection;
+  fadeEnabled: boolean;
+  fadeDurationMs: number;
+  normalizationEnabled: boolean;
+  eqEnabled: boolean;
+  speed: number;
+  pitch: number;
+  pauseOnDeviceSwitch: boolean;
+  rememberLastTrack: boolean;
+  duckOnFocusLoss: boolean;
+  ncmLoggedIn: boolean;
+  ncmNickname: string;
+  ncmQualityLabel: string;
+  ncmActualQualityText: string;
+  ncmAllowFallback: boolean;
+  ncmAllowTrial: boolean;
+  libraryCount: number;
+  cacheStats: NativeCacheStats;
+  appInfo: NativeAppInfo | null;
+}>();
+
+const emit = defineEmits<{
+  (e: "update:section", value: SettingsSection): void;
+  (e: "exit"): void;
+  (e: "apply-power-mode", mode: PowerMode): void;
+  (e: "toggle-spectrum"): void;
+  (e: "patch-pref", key: keyof MobilePrefs, value: MobilePrefs[keyof MobilePrefs]): void;
+  (e: "update-fade", enabled: boolean, durationMs: number): void;
+  (e: "toggle-normalization"): void;
+  (e: "toggle-eq"): void;
+  (e: "open-dsp"): void;
+  (e: "update-speed", value: number): void;
+  (e: "update-pitch", value: number): void;
+  (e: "toggle-pause-device"): void;
+  (e: "toggle-remember-track"): void;
+  (e: "toggle-duck-focus"): void;
+  (e: "open-quality"): void;
+  (e: "toggle-ncm-fallback"): void;
+  (e: "toggle-ncm-trial"): void;
+  (e: "open-login"): void;
+  (e: "open-cookie"): void;
+  (e: "open-lyric-sheet"): void;
+  (e: "scan-local"): void;
+  (e: "pick-audio"): void;
+  (e: "open-url"): void;
+  (e: "refresh-cache"): void;
+  (e: "clear-cache", target: "covers" | "tracks" | "webview" | "all"): void;
+  (e: "clear-library-index"): void;
+  (e: "export-prefs"): void;
+  (e: "import-prefs", rawJson: string): void;
+  (e: "reset-prefs"): void;
+}>();
+
+const showBackupBox = ref(false);
+const backupJsonInput = ref("");
+
+const sectionTitleMap: Record<SettingsSection, string> = {
+  home: "设置",
+  appearance: "外观与渲染",
+  player: "播放与音频",
+  lyric: "歌词显示与匹配",
+  platform: "在线平台与音质",
+  storage: "本地资料库与缓存",
+  about: "关于 SPlayer Next",
+};
+
+const powerModeLabel = computed(() =>
+  props.prefs.powerMode === "eco" ? "省电" : props.prefs.powerMode === "balanced" ? "均衡" : "流畅",
+);
+
+const lyricPrefLabel = computed(
+  () =>
+    LYRIC_SOURCE_OPTIONS.find((item) => item.value === props.prefs.lyricSourcePreference)?.label ??
+    "自动",
+);
+
+const shortAudioLabel = computed(
+  () =>
+    SHORT_AUDIO_OPTIONS.find((item) => item.value === props.prefs.minDurationMs)?.label ?? "关闭",
+);
+
+const totalCacheText = computed(() => formatBytes(props.cacheStats.totalBytes));
+
+const goSection = (next: SettingsSection): void => {
+  emit("update:section", next);
+  if (next === "storage") {
+    emit("refresh-cache");
+  }
+};
+
+const handleBack = (): void => {
+  if (props.section !== "home") {
+    emit("update:section", "home");
+    return;
+  }
+  emit("exit");
+};
+
+const submitImport = (): void => {
+  const raw = backupJsonInput.value.trim();
+  if (!raw) return;
+  emit("import-prefs", raw);
+  backupJsonInput.value = "";
+  showBackupBox.value = false;
+};
+</script>
+
+<template>
+  <div class="ms-root">
+    <div class="am-nav-bar">
+      <button class="am-nav-back" @click="handleBack">
+        <MobileIcon name="back" :size="20" />
+        <span>{{ section === "home" ? "我的" : "设置" }}</span>
+      </button>
+    </div>
+
+    <h1 class="am-large-title sub">{{ sectionTitleMap[section] }}</h1>
+
+    <Transition name="stage-fade" mode="out-in">
+      <!-- ==================== 设置首页 ==================== -->
+      <div v-if="section === 'home'" key="home" class="ms-pane">
+        <div class="am-group-label">界面与体验</div>
+        <div class="am-inset-group">
+          <button class="am-table-row btn" @click="goSection('appearance')">
+            <span class="ms-row-lead">
+              <span class="ms-icon-badge purple">
+                <MobileIcon name="palette" :size="16" />
+              </span>
+              <span class="am-table-label">外观与渲染</span>
+            </span>
+            <span class="am-row-right-val">
+              <span>{{ powerModeLabel }}</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </span>
+          </button>
+
+          <button class="am-table-row btn" @click="goSection('player')">
+            <span class="ms-row-lead">
+              <span class="ms-icon-badge pink">
+                <MobileIcon name="sliders" :size="16" />
+              </span>
+              <span class="am-table-label">播放与音频</span>
+            </span>
+            <span class="am-row-right-val">
+              <span>{{ fadeEnabled ? `${fadeDurationMs}ms 渐变` : "直切" }}</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </span>
+          </button>
+
+          <button class="am-table-row btn last" @click="goSection('lyric')">
+            <span class="ms-row-lead">
+              <span class="ms-icon-badge blue">
+                <MobileIcon name="lyrics" :size="16" />
+              </span>
+              <span class="am-table-label">歌词显示与匹配</span>
+            </span>
+            <span class="am-row-right-val">
+              <span>{{ lyricPrefLabel }}</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </span>
+          </button>
+        </div>
+
+        <div class="am-group-label">音源与存储</div>
+        <div class="am-inset-group">
+          <button class="am-table-row btn" @click="goSection('platform')">
+            <span class="ms-row-lead">
+              <span class="ms-icon-badge red">
+                <MobileIcon name="cloud" :size="16" />
+              </span>
+              <span class="am-table-label">在线平台与音质</span>
+            </span>
+            <span class="am-row-right-val">
+              <span>{{ ncmQualityLabel }}</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </span>
+          </button>
+
+          <button class="am-table-row btn last" @click="goSection('storage')">
+            <span class="ms-row-lead">
+              <span class="ms-icon-badge orange">
+                <MobileIcon name="database" :size="16" />
+              </span>
+              <span class="am-table-label">本地资料库与缓存</span>
+            </span>
+            <span class="am-row-right-val">
+              <span>{{ totalCacheText }}</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </span>
+          </button>
+        </div>
+
+        <div class="am-group-label">信息</div>
+        <div class="am-inset-group">
+          <button class="am-table-row btn last" @click="goSection('about')">
+            <span class="ms-row-lead">
+              <span class="ms-icon-badge gray">
+                <MobileIcon name="info" :size="16" />
+              </span>
+              <span class="am-table-label">关于 SPlayer Next</span>
+            </span>
+            <span class="am-row-right-val">
+              <span>v{{ appInfo?.versionName || "0.1.0-alpha" }}</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </span>
+          </button>
+        </div>
+        <p class="am-group-footer">
+          设置结构对齐 SPlayer-Next 桌面版，所有开关已直连 Rust 音频引擎或原生服务
+        </p>
+      </div>
+
+      <!-- ==================== 外观与渲染 ==================== -->
+      <div v-else-if="section === 'appearance'" key="appearance" class="ms-pane">
+        <div class="am-group-label">渲染与功耗</div>
+        <div class="am-inset-group">
+          <div class="am-group-pad">
+            <div class="am-segmented inside">
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.powerMode === 'eco' }"
+                @click="emit('apply-power-mode', 'eco')"
+              >
+                省电
+              </button>
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.powerMode === 'balanced' }"
+                @click="emit('apply-power-mode', 'balanced')"
+              >
+                均衡
+              </button>
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.powerMode === 'vivid' }"
+                @click="emit('apply-power-mode', 'vivid')"
+              >
+                流畅
+              </button>
+            </div>
+          </div>
+          <div class="am-group-pad border-top">
+            <div class="ms-sub-caption">动态背景引擎</div>
+            <div class="am-segmented inside">
+              <button
+                v-for="eng in [
+                  { key: 'mesh', label: '流体' },
+                  { key: 'isolation', label: '极光' },
+                  { key: 'titanium', label: '钛金' },
+                ] as Array<{ key: PlayerBgRenderer; label: string }>"
+                :key="eng.key"
+                class="am-seg-item"
+                :class="{ active: prefs.bgEngine === eng.key }"
+                @click="emit('patch-pref', 'bgEngine', eng.key)"
+              >
+                {{ eng.label }}
+              </button>
+            </div>
+          </div>
+          <div class="am-table-row" @click="emit('toggle-spectrum')">
+            <span class="am-table-label">底部频谱可视化</span>
+            <span class="ios-switch" :class="{ on: prefs.showSpectrum }" />
+          </div>
+          <div
+            class="am-table-row last"
+            @click="emit('patch-pref', 'reduceMotion', !prefs.reduceMotion)"
+          >
+            <span class="am-table-label">减少动态效果</span>
+            <span class="ios-switch" :class="{ on: prefs.reduceMotion }" />
+          </div>
+        </div>
+        <p class="am-group-footer">
+          省电模式停用动态背景与 FFT
+          频谱分析，显著降低发热与耗电；动态背景引擎在均衡与流畅模式下生效
+        </p>
+
+        <div class="am-group-label">布局与显示</div>
+        <div class="am-inset-group">
+          <div class="am-group-pad">
+            <div class="ms-sub-caption">歌曲列表密度</div>
+            <div class="am-segmented inside">
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.songListStyle === 'comfortable' }"
+                @click="emit('patch-pref', 'songListStyle', 'comfortable')"
+              >
+                舒适
+              </button>
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.songListStyle === 'compact' }"
+                @click="emit('patch-pref', 'songListStyle', 'compact')"
+              >
+                紧凑
+              </button>
+            </div>
+          </div>
+          <div class="am-group-pad border-top">
+            <div class="ms-sub-caption">播放页右侧时间</div>
+            <div class="am-segmented inside">
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.timeFormat === 'remaining' }"
+                @click="emit('patch-pref', 'timeFormat', 'remaining')"
+              >
+                剩余时间
+              </button>
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.timeFormat === 'duration' }"
+                @click="emit('patch-pref', 'timeFormat', 'duration')"
+              >
+                总时长
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== 播放与音频 ==================== -->
+      <div v-else-if="section === 'player'" key="player" class="ms-pane">
+        <div class="am-group-label">Rust 音频引擎</div>
+        <div class="am-inset-group">
+          <div
+            class="am-table-row"
+            :class="{ last: !fadeEnabled }"
+            @click="emit('update-fade', !fadeEnabled, fadeDurationMs)"
+          >
+            <span class="am-table-label">播放 / 暂停淡入淡出</span>
+            <span class="ios-switch" :class="{ on: fadeEnabled }" />
+          </div>
+          <div v-if="fadeEnabled" class="am-slider-row">
+            <div class="am-slider-head">
+              <span>渐变时长</span>
+              <span class="am-slider-val">{{ fadeDurationMs }} ms</span>
+            </div>
+            <input
+              type="range"
+              class="ios-range"
+              min="20"
+              max="600"
+              step="20"
+              :value="fadeDurationMs"
+              @input="emit('update-fade', true, Number(($event.target as HTMLInputElement).value))"
+            />
+          </div>
+          <div class="am-table-row" @click="emit('toggle-normalization')">
+            <span class="am-table-label">响度均衡</span>
+            <span class="ios-switch" :class="{ on: normalizationEnabled }" />
+          </div>
+          <div class="am-table-row" @click="emit('toggle-eq')">
+            <span class="am-table-label">10 段均衡器</span>
+            <span class="ios-switch" :class="{ on: eqEnabled }" />
+          </div>
+          <button class="am-table-row btn" @click="emit('open-dsp')">
+            <span class="am-table-label">精细调节 EQ 频段与预设</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <div class="am-slider-row">
+            <div class="am-slider-head">
+              <span>播放倍速</span>
+              <span class="am-slider-val">{{ speed.toFixed(2) }}×</span>
+            </div>
+            <input
+              type="range"
+              class="ios-range"
+              min="0.5"
+              max="2"
+              step="0.05"
+              :value="speed"
+              @input="emit('update-speed', Number(($event.target as HTMLInputElement).value))"
+            />
+          </div>
+          <div class="am-slider-row last">
+            <div class="am-slider-head">
+              <span>音高变调</span>
+              <span class="am-slider-val">{{ pitch > 0 ? `+${pitch}` : pitch }} 半音</span>
+            </div>
+            <input
+              type="range"
+              class="ios-range"
+              min="-12"
+              max="12"
+              step="1"
+              :value="pitch"
+              @input="emit('update-pitch', Number(($event.target as HTMLInputElement).value))"
+            />
+          </div>
+        </div>
+        <p class="am-group-footer">关闭淡入淡出或设为 40–80ms 可获得最干脆的暂停与恢复响应</p>
+
+        <div class="am-group-label">播放控制与设备</div>
+        <div class="am-inset-group">
+          <div class="am-table-row" @click="emit('toggle-remember-track')">
+            <span class="am-table-label">记住上次曲目与进度</span>
+            <span class="ios-switch" :class="{ on: rememberLastTrack }" />
+          </div>
+          <div class="am-table-row" @click="emit('toggle-pause-device')">
+            <span class="am-table-label">耳机 / 蓝牙断开自动暂停</span>
+            <span class="ios-switch" :class="{ on: pauseOnDeviceSwitch }" />
+          </div>
+          <div class="am-table-row last" @click="emit('toggle-duck-focus')">
+            <span class="am-table-label">短暂失焦时降低音量</span>
+            <span class="ios-switch" :class="{ on: duckOnFocusLoss }" />
+          </div>
+        </div>
+        <p class="am-group-footer">关闭「短暂失焦时降低音量」后，收到导航等提示音时会直接暂停</p>
+
+        <div class="am-group-label">列表点歌行为</div>
+        <div class="am-inset-group">
+          <div class="am-group-pad">
+            <div class="ms-sub-caption">歌单 / 资料库点击歌曲</div>
+            <div class="am-segmented inside">
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.songListPlayBehavior === 'all' }"
+                @click="emit('patch-pref', 'songListPlayBehavior', 'all')"
+              >
+                替换整个列表
+              </button>
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.songListPlayBehavior === 'current' }"
+                @click="emit('patch-pref', 'songListPlayBehavior', 'current')"
+              >
+                仅播当前曲目
+              </button>
+            </div>
+          </div>
+          <div class="am-group-pad border-top">
+            <div class="ms-sub-caption">搜索结果点击歌曲</div>
+            <div class="am-segmented inside">
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.searchPlayBehavior === 'current' }"
+                @click="emit('patch-pref', 'searchPlayBehavior', 'current')"
+              >
+                仅播当前曲目
+              </button>
+              <button
+                class="am-seg-item"
+                :class="{ active: prefs.searchPlayBehavior === 'all' }"
+                @click="emit('patch-pref', 'searchPlayBehavior', 'all')"
+              >
+                播放全部结果
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== 歌词显示与匹配 ==================== -->
+      <div v-else-if="section === 'lyric'" key="lyric" class="ms-pane">
+        <div class="am-group-label">歌词匹配来源</div>
+        <div class="am-inset-group">
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'autoMatchLyric', !prefs.autoMatchLyric)"
+          >
+            <span class="am-table-label">自动在线匹配缺失歌词</span>
+            <span class="ios-switch" :class="{ on: prefs.autoMatchLyric }" />
+          </div>
+          <div class="am-group-pad border-top">
+            <div class="ms-sub-caption">首选匹配平台</div>
+            <div class="ms-chip-grid">
+              <button
+                v-for="opt in LYRIC_SOURCE_OPTIONS"
+                :key="opt.value"
+                class="am-preset-pill"
+                :class="{ active: prefs.lyricSourcePreference === opt.value }"
+                @click="emit('patch-pref', 'lyricSourcePreference', opt.value as LyricSourcePref)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
+          <button class="am-table-row btn last" @click="emit('open-lyric-sheet')">
+            <span class="am-table-label">当前曲目歌词候选与回滚</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+        </div>
+
+        <div class="am-group-label">多语言与视觉效果</div>
+        <div class="am-inset-group">
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'showTranslation', !prefs.showTranslation)"
+          >
+            <span class="am-table-label">显示译文</span>
+            <span class="ios-switch" :class="{ on: prefs.showTranslation }" />
+          </div>
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'showRomanization', !prefs.showRomanization)"
+          >
+            <span class="am-table-label">显示音译</span>
+            <span class="ios-switch" :class="{ on: prefs.showRomanization }" />
+          </div>
+          <div class="am-table-row" @click="emit('patch-pref', 'showRuby', !prefs.showRuby)">
+            <span class="am-table-label">显示词内注音（Ruby）</span>
+            <span class="ios-switch" :class="{ on: prefs.showRuby }" />
+          </div>
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'enableLyricBlur', !prefs.enableLyricBlur)"
+          >
+            <span class="am-table-label">歌词景深模糊</span>
+            <span class="ios-switch" :class="{ on: prefs.enableLyricBlur }" />
+          </div>
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'hidePassedLines', !prefs.hidePassedLines)"
+          >
+            <span class="am-table-label">隐藏已播放行</span>
+            <span class="ios-switch" :class="{ on: prefs.hidePassedLines }" />
+          </div>
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'bgAlwaysBelow', !prefs.bgAlwaysBelow)"
+          >
+            <span class="am-table-label">背景人声始终置于下方</span>
+            <span class="ios-switch" :class="{ on: prefs.bgAlwaysBelow }" />
+          </div>
+          <div
+            class="am-table-row last"
+            @click="emit('patch-pref', 'useAMSpring', !prefs.useAMSpring)"
+          >
+            <span class="am-table-label">AMLL 弹簧滚动动画</span>
+            <span class="ios-switch" :class="{ on: prefs.useAMSpring }" />
+          </div>
+        </div>
+
+        <div class="am-group-label">布局与回弹</div>
+        <div class="am-inset-group">
+          <div class="am-slider-row">
+            <div class="am-slider-head">
+              <span>高亮行垂直位置</span>
+              <span class="am-slider-val">{{ Math.round(prefs.alignPosition * 100) }}%</span>
+            </div>
+            <input
+              type="range"
+              class="ios-range"
+              min="0.15"
+              max="0.65"
+              step="0.02"
+              :value="prefs.alignPosition"
+              @input="
+                emit(
+                  'patch-pref',
+                  'alignPosition',
+                  Number(($event.target as HTMLInputElement).value),
+                )
+              "
+            />
+          </div>
+          <div class="am-slider-row">
+            <div class="am-slider-head">
+              <span>逐字渐变宽度</span>
+              <span class="am-slider-val">{{ prefs.wordFadeWidth.toFixed(1) }}</span>
+            </div>
+            <input
+              type="range"
+              class="ios-range"
+              min="0.1"
+              max="1"
+              step="0.1"
+              :value="prefs.wordFadeWidth"
+              @input="
+                emit(
+                  'patch-pref',
+                  'wordFadeWidth',
+                  Number(($event.target as HTMLInputElement).value),
+                )
+              "
+            />
+          </div>
+          <div class="am-group-pad border-top">
+            <div class="ms-sub-caption">手动滑动后自动回弹</div>
+            <div class="ms-chip-grid">
+              <button
+                v-for="opt in LYRIC_RETURN_OPTIONS"
+                :key="opt.value"
+                class="am-preset-pill"
+                :class="{ active: prefs.lyricReturnDelayMs === opt.value }"
+                @click="emit('patch-pref', 'lyricReturnDelayMs', opt.value)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="am-group-label">AMLL 歌词预处理优化</div>
+        <div class="am-inset-group">
+          <div
+            class="am-table-row"
+            @click="
+              emit(
+                'patch-pref',
+                'amllCleanUnintentionalOverlaps',
+                !prefs.amllCleanUnintentionalOverlaps,
+              )
+            "
+          >
+            <span class="am-table-label">清理无意的时间重叠</span>
+            <span class="ios-switch" :class="{ on: prefs.amllCleanUnintentionalOverlaps }" />
+          </div>
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'amllTryAdvanceStartTime', !prefs.amllTryAdvanceStartTime)"
+          >
+            <span class="am-table-label">尝试提前行开始时间</span>
+            <span class="ios-switch" :class="{ on: prefs.amllTryAdvanceStartTime }" />
+          </div>
+          <div
+            class="am-table-row"
+            @click="
+              emit(
+                'patch-pref',
+                'amllSyncMainAndBackgroundLines',
+                !prefs.amllSyncMainAndBackgroundLines,
+              )
+            "
+          >
+            <span class="am-table-label">同步主行与背景行</span>
+            <span class="ios-switch" :class="{ on: prefs.amllSyncMainAndBackgroundLines }" />
+          </div>
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'amllNormalizeSpaces', !prefs.amllNormalizeSpaces)"
+          >
+            <span class="am-table-label">规范化多余空格</span>
+            <span class="ios-switch" :class="{ on: prefs.amllNormalizeSpaces }" />
+          </div>
+          <div
+            class="am-table-row last"
+            @click="emit('patch-pref', 'amllResetLineTimestamps', !prefs.amllResetLineTimestamps)"
+          >
+            <span class="am-table-label">重置异常行时间戳</span>
+            <span class="ios-switch" :class="{ on: prefs.amllResetLineTimestamps }" />
+          </div>
+        </div>
+        <p class="am-group-footer">AMLL 预处理优化在重新加载歌词或切歌后生效</p>
+      </div>
+
+      <!-- ==================== 在线平台与音质 ==================== -->
+      <div v-else-if="section === 'platform'" key="platform" class="ms-pane">
+        <div class="am-group-label">NCM 账号</div>
+        <div class="am-inset-group">
+          <button
+            class="am-table-row btn"
+            @click="ncmLoggedIn ? emit('open-cookie') : emit('open-login')"
+          >
+            <span class="am-table-label">{{ ncmLoggedIn ? "已登录账号" : "登录 NCM 账号" }}</span>
+            <span class="am-row-right-val">
+              <span>{{ ncmLoggedIn ? ncmNickname || "已连接" : "去登录" }}</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </span>
+          </button>
+          <button class="am-table-row btn last" @click="emit('open-cookie')">
+            <span class="am-table-label">粘贴 Cookie 登录 / 更新</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+        </div>
+
+        <div class="am-group-label">NCM 音质策略</div>
+        <div class="am-inset-group">
+          <button class="am-table-row btn" @click="emit('open-quality')">
+            <span class="am-table-label">NCM 目标音质</span>
+            <span class="am-row-right-val">
+              <span>{{ ncmQualityLabel }}</span>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </span>
+          </button>
+          <div v-if="ncmActualQualityText" class="am-table-row">
+            <span class="am-table-label muted">当前曲目实际档位</span>
+            <span class="ms-right-muted">{{ ncmActualQualityText }}</span>
+          </div>
+          <div class="am-table-row" @click="emit('toggle-ncm-fallback')">
+            <span class="am-table-label">无权限时自动降级</span>
+            <span class="ios-switch" :class="{ on: ncmAllowFallback }" />
+          </div>
+          <div class="am-table-row last" @click="emit('toggle-ncm-trial')">
+            <span class="am-table-label">允许播放试听片段</span>
+            <span class="ios-switch" :class="{ on: ncmAllowTrial }" />
+          </div>
+        </div>
+        <p class="am-group-footer">
+          关闭自动降级或试听片段后，遇到超出账号权益的档位将直接提示原因，不会静默回退
+        </p>
+      </div>
+
+      <!-- ==================== 本地资料库与缓存 ==================== -->
+      <div v-else-if="section === 'storage'" key="storage" class="ms-pane">
+        <div class="am-group-label">本地曲库</div>
+        <div class="am-inset-group">
+          <div class="am-group-pad">
+            <div class="ms-sub-caption">过滤短音频（当前：{{ shortAudioLabel }}）</div>
+            <div class="ms-chip-grid">
+              <button
+                v-for="opt in SHORT_AUDIO_OPTIONS"
+                :key="opt.value"
+                class="am-preset-pill"
+                :class="{ active: prefs.minDurationMs === opt.value }"
+                @click="emit('patch-pref', 'minDurationMs', opt.value)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
+          <button class="am-table-row btn" @click="emit('scan-local')">
+            <span class="am-table-label red">重新扫描本地音乐</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <button class="am-table-row btn" @click="emit('pick-audio')">
+            <span class="am-table-label">导入单个音频文件</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <button class="am-table-row btn last" @click="emit('open-url')">
+            <span class="am-table-label">播放网络直链</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+        </div>
+
+        <div class="am-group-label">缓存管理</div>
+        <div class="am-inset-group">
+          <div class="am-table-row">
+            <div class="ms-cache-text">
+              <span class="am-table-label">封面缩略图缓存</span>
+              <span class="ms-cache-sub">
+                {{ formatBytes(cacheStats.coverBytes) }} · {{ cacheStats.coverFiles }} 个文件
+              </span>
+            </div>
+            <button class="ms-mini-action" @click="emit('clear-cache', 'covers')">清理</button>
+          </div>
+          <div class="am-table-row">
+            <div class="ms-cache-text">
+              <span class="am-table-label">临时导入音频缓存</span>
+              <span class="ms-cache-sub">
+                {{ formatBytes(cacheStats.trackBytes) }} · {{ cacheStats.trackFiles }} 个文件
+              </span>
+            </div>
+            <button class="ms-mini-action" @click="emit('clear-cache', 'tracks')">清理</button>
+          </div>
+          <div class="am-table-row">
+            <div class="ms-cache-text">
+              <span class="am-table-label">WebView 资源缓存</span>
+              <span class="ms-cache-sub">
+                {{ formatBytes(cacheStats.webBytes) }} · {{ cacheStats.webFiles }} 个文件
+              </span>
+            </div>
+            <button class="ms-mini-action" @click="emit('clear-cache', 'webview')">清理</button>
+          </div>
+          <div class="am-table-row">
+            <div class="ms-cache-text">
+              <span class="am-table-label">本地曲库索引</span>
+              <span class="ms-cache-sub">{{ libraryCount }} 首已记录曲目</span>
+            </div>
+            <button class="ms-mini-action" @click="emit('clear-library-index')">清除</button>
+          </div>
+          <button class="am-table-row btn last" @click="emit('clear-cache', 'all')">
+            <span class="am-table-label red">清理全部缓存（{{ totalCacheText }}）</span>
+          </button>
+        </div>
+
+        <div class="am-group-label">备份与重置</div>
+        <div class="am-inset-group">
+          <button class="am-table-row btn" @click="emit('export-prefs')">
+            <span class="am-table-label">复制导出设置 JSON</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <button class="am-table-row btn" @click="showBackupBox = !showBackupBox">
+            <span class="am-table-label">粘贴 JSON 恢复设置</span>
+            <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+          </button>
+          <div v-if="showBackupBox" class="am-group-pad border-top">
+            <textarea
+              v-model="backupJsonInput"
+              class="am-textarea compact"
+              placeholder="在此粘贴导出的设置 JSON…"
+            />
+            <button class="am-primary-btn full" @click="submitImport">确认导入</button>
+          </div>
+          <button class="am-table-row btn last" @click="emit('reset-prefs')">
+            <span class="am-table-label red">恢复默认设置</span>
+          </button>
+        </div>
+        <p class="am-group-footer">
+          当前仅缓存本地扫描封面与临时导入音频；在线音频与歌词尚无离线磁盘缓存
+        </p>
+      </div>
+
+      <!-- ==================== 关于 ==================== -->
+      <div v-else key="about" class="ms-pane">
+        <div class="ms-about-hero">
+          <div class="ms-about-logo">S</div>
+          <div class="ms-about-name">SPlayer Next</div>
+          <div class="ms-about-ver">
+            Android 移植版 v{{ appInfo?.versionName || "0.1.0-alpha" }} （Build
+            {{ appInfo?.versionCode ?? 1 }}）
+          </div>
+        </div>
+
+        <div class="am-group-label">运行环境</div>
+        <div class="am-inset-group">
+          <div class="am-table-row">
+            <span class="am-table-label">Rust 音频引擎</span>
+            <span class="ms-right-muted" :class="{ ok: appInfo?.rustEngineLoaded }">
+              {{ appInfo?.rustEngineLoaded ? "已加载" : "未加载" }}
+            </span>
+          </div>
+          <div v-if="appInfo?.outputSampleRate" class="am-table-row">
+            <span class="am-table-label">当前输出规格</span>
+            <span class="ms-right-muted">
+              {{
+                (appInfo.outputSampleRate / 1000).toFixed(
+                  appInfo.outputSampleRate % 1000 === 0 ? 0 : 1,
+                )
+              }}
+              kHz / {{ appInfo.outputChannels || 2 }} ch
+            </span>
+          </div>
+          <div class="am-table-row">
+            <span class="am-table-label">设备型号</span>
+            <span class="ms-right-muted">{{ appInfo?.deviceModel || "Android" }}</span>
+          </div>
+          <div class="am-table-row last">
+            <span class="am-table-label">系统版本</span>
+            <span class="ms-right-muted">
+              Android {{ appInfo?.androidVersion || "-" }}（API {{ appInfo?.sdkInt || "-" }}）
+            </span>
+          </div>
+        </div>
+        <p class="am-group-footer">
+          播放核心复用 SPlayer-Next 原版 Rust audio-engine（AAudio），歌词界面复用 Vue 3 与 AMLL
+        </p>
+      </div>
+    </Transition>
+  </div>
+</template>
+
+<style scoped>
+.ms-root {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 16px;
+}
+
+.ms-pane {
+  display: flex;
+  flex-direction: column;
+}
+
+.am-nav-bar {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-left: -8px;
+}
+
+.am-nav-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: none;
+  background: transparent;
+  color: var(--am-red, #fa2d48);
+  font-size: 17px;
+  font-weight: 400;
+  padding: 6px 4px;
+}
+
+.am-large-title {
+  margin: 0 0 14px;
+  font-size: 32px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.12;
+  color: #ffffff;
+}
+
+.am-large-title.sub {
+  margin-top: 2px;
+}
+
+.am-group-label {
+  margin: 20px 0 8px 14px;
+  font-size: 13px;
+  color: var(--am-label-2, rgba(235, 235, 245, 0.6));
+  letter-spacing: 0.02em;
+}
+
+.am-group-footer {
+  margin: 8px 14px 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--am-label-2, rgba(235, 235, 245, 0.55));
+}
+
+.am-inset-group {
+  border-radius: 12px;
+  background: var(--am-surface, #1c1c1e);
+  overflow: hidden;
+}
+
+.am-group-pad {
+  padding: 12px 14px;
+  border-bottom: 0.5px solid var(--am-sep, rgba(255, 255, 255, 0.1));
+}
+
+.am-group-pad:last-child {
+  border-bottom: none;
+}
+
+.am-table-row {
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 16px;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  position: relative;
+}
+
+.am-table-row:not(.last)::after {
+  content: "";
+  position: absolute;
+  left: 16px;
+  right: 0;
+  bottom: 0;
+  height: 0.5px;
+  background: var(--am-sep, rgba(255, 255, 255, 0.1));
+}
+
+.am-table-row.btn:active {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.am-table-label {
+  font-size: 16px;
+  font-weight: 400;
+  color: #ffffff;
+}
+
+.am-table-label.red {
+  color: var(--am-red, #fa2d48);
+}
+
+.am-row-right-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 15px;
+  color: var(--am-label-2, rgba(235, 235, 245, 0.55));
+  flex-shrink: 0;
+}
+
+.am-chevron {
+  color: rgba(235, 235, 245, 0.35);
+  flex-shrink: 0;
+}
+
+.am-segmented {
+  display: flex;
+  padding: 2px;
+  border-radius: 9px;
+  background: #2c2c2e;
+}
+
+.am-seg-item {
+  flex: 1;
+  height: 30px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(235, 235, 245, 0.65);
+  font-size: 13px;
+  font-weight: 500;
+  transition:
+    background 0.16s ease,
+    color 0.16s ease;
+}
+
+.am-seg-item.active {
+  background: #636366;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.ios-switch {
+  width: 51px;
+  height: 31px;
+  border-radius: 999px;
+  background: rgba(120, 120, 128, 0.36);
+  position: relative;
+  transition: background 0.2s ease;
+  flex-shrink: 0;
+}
+
+.ios-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 27px;
+  height: 27px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25);
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ios-switch.on {
+  background: #34c759;
+}
+
+.ios-switch.on::after {
+  transform: translateX(20px);
+}
+
+.am-preset-pill {
+  min-width: 52px;
+  height: 32px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 8px;
+  background: var(--am-surface-2, #2c2c2e);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.am-slider-row {
+  padding: 12px 16px;
+  position: relative;
+}
+
+.am-slider-row:not(.last)::after {
+  content: "";
+  position: absolute;
+  left: 16px;
+  right: 0;
+  bottom: 0;
+  height: 0.5px;
+  background: var(--am-sep, rgba(255, 255, 255, 0.1));
+}
+
+.am-slider-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 15px;
+  color: #ffffff;
+  margin-bottom: 6px;
+}
+
+.am-slider-val {
+  color: rgba(235, 235, 245, 0.6);
+  font-variant-numeric: tabular-nums;
+}
+
+.ios-range {
+  width: 100%;
+  accent-color: #fa2d48;
+}
+
+.am-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  background: #2c2c2e;
+  color: #ffffff;
+  font-size: 13px;
+  padding: 10px 12px;
+  resize: none;
+  outline: none;
+}
+
+.am-primary-btn {
+  height: 40px;
+  border: none;
+  border-radius: 10px;
+  background: #fa2d48;
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.stage-fade-enter-active,
+.stage-fade-leave-active {
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease;
+}
+
+.stage-fade-enter-from,
+.stage-fade-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+.ms-row-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ms-icon-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.ms-icon-badge.purple {
+  background: linear-gradient(145deg, #af52de, #7b2cbf);
+}
+
+.ms-icon-badge.pink {
+  background: linear-gradient(145deg, #ff375f, #d61f45);
+}
+
+.ms-icon-badge.blue {
+  background: linear-gradient(145deg, #0a84ff, #005ecb);
+}
+
+.ms-icon-badge.red {
+  background: linear-gradient(145deg, #fa2d48, #c41630);
+}
+
+.ms-icon-badge.orange {
+  background: linear-gradient(145deg, #ff9f0a, #d97706);
+}
+
+.ms-icon-badge.gray {
+  background: linear-gradient(145deg, #636366, #48484a);
+}
+
+.border-top {
+  border-top: 0.5px solid rgba(255, 255, 255, 0.1);
+}
+
+.ms-sub-caption {
+  font-size: 13px;
+  color: rgba(235, 235, 245, 0.6);
+  margin-bottom: 8px;
+}
+
+.ms-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ms-chip-grid .am-preset-pill.active {
+  background: #fa2d48;
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.ms-cache-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ms-cache-sub {
+  font-size: 12px;
+  color: rgba(235, 235, 245, 0.55);
+  font-variant-numeric: tabular-nums;
+}
+
+.ms-mini-action {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 0;
+  background: rgba(250, 45, 72, 0.16);
+  color: #ff6b80;
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ms-right-muted {
+  font-size: 14px;
+  color: rgba(235, 235, 245, 0.55);
+  text-align: right;
+}
+
+.ms-right-muted.ok {
+  color: #30d158;
+}
+
+.am-table-label.muted {
+  color: rgba(235, 235, 245, 0.65);
+}
+
+.am-textarea.compact {
+  min-height: 76px;
+  margin-bottom: 10px;
+}
+
+.am-primary-btn.full {
+  width: 100%;
+}
+
+.ms-about-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 20px 16px 12px;
+  gap: 6px;
+}
+
+.ms-about-logo {
+  width: 68px;
+  height: 68px;
+  border-radius: 18px;
+  background: linear-gradient(145deg, #fa2d48, #b5152e);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 36px;
+  font-weight: 800;
+  color: #ffffff;
+  box-shadow: 0 10px 28px rgba(250, 45, 72, 0.3);
+  margin-bottom: 6px;
+}
+
+.ms-about-name {
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+  color: #ffffff;
+}
+
+.ms-about-ver {
+  font-size: 13px;
+  color: rgba(235, 235, 245, 0.6);
+}
+</style>

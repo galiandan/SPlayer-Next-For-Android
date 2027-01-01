@@ -679,6 +679,7 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
                 "pitch": inner.pitch(),
                 "equalizerEnabled": inner.equalizer_enabled(),
                 "normalizationEnabled": inner.normalization_enabled(),
+                "fadeDuration": inner.fade_duration(),
             });
             env.new_string(payload.to_string())
         })
@@ -767,6 +768,22 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
             .inner
             .lock()
             .set_normalization_enabled(enabled == JNI_TRUE);
+    }
+}
+
+/// 设置淡入淡出时长（毫秒，0 表示关闭渐变）
+#[no_mangle]
+pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetFadeDuration(
+    _unowned_env: EnvUnowned,
+    _class: JClass,
+    handle: jlong,
+    duration_ms: jlong,
+) {
+    if let Some(player) = unsafe { retain_handle(handle) } {
+        player
+            .inner
+            .lock()
+            .set_fade_duration(duration_ms.clamp(0, 2000) as u64);
     }
 }
 
