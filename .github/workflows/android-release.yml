@@ -1,0 +1,124 @@
+# Android Release 自动发布工作流
+# 当 Android APK 工作流在 dev 分支构建成功时自动复用其 Artifact 发布 GitHub Pre-release，
+# 也可手动触发（支持指定 run_id 或自动选取最近一次成功的 Android APK 构建）
+name: Android Release
+
+on:
+  workflow_run:
+    workflows: ["Android APK"]
+    types: [completed]
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "指定 Android APK 构建 Run ID（留空则自动取最近一次成功构建）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.event.workflow_run.id || inputs.run_id || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-release:
+    name: Publish Android Pre-release
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository metadata
+        uses: actions/checkout@v5
+
+      - name: Resolve source Android APK run
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          WF_RUN_ID: ${{ github.event.workflow_run.id }}
+          WF_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            RUN_ID="$WF_RUN_ID"
+            HEAD_SHA="$WF_HEAD_SHA"
+          elif [[ -n "$INPUT_RUN_ID" ]]; then
+            RUN_ID="$INPUT_RUN_ID"
+            HEAD_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '.head_sha')"
+          else
+            RUN_JSON="$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow=android-apk.yml --branch=dev --status=success --limit 1 --json databaseId,headSha)"
+            RUN_ID="$(echo "$RUN_JSON" | jq -r '.[0].databaseId // empty')"
+            HEAD_SHA="$(echo "$RUN_JSON" | jq -r '.[0].headSha // empty')"
+          fi
+
+          if [[ -z "$RUN_ID" || -z "$HEAD_SHA" ]]; then
+            echo "未找到可用的成功 Android APK 构建记录"
+            exit 1
+          fi
+
+          echo "run_id=${RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Using Android APK run ${RUN_ID} (${HEAD_SHA})"
+
+      - name: Download APK artifacts from source run
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.source.outputs.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist-apk dist-apk-flat
+          mkdir -p dist-apk dist-apk-flat
+          gh run download "$RUN_ID" --repo "${GITHUB_REPOSITORY}" -D dist-apk
+          find dist-apk -type f -name '*.apk' -exec cp {} dist-apk-flat/ \;
+          ls -lh dist-apk-flat/
+
+          APK_COUNT="$(find dist-apk-flat -type f -name '*.apk' | wc -l)"
+          if [[ "$APK_COUNT" -eq 0 ]]; then
+            echo "Artifact 中未找到任何 APK 文件"
+            exit 1
+          fi
+
+          # 优先从 Artifact 目录名或 APK 文件名解析版本号，避免元数据与产物不一致
+          ART_NAME="$(find dist-apk -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -n 1 || true)"
+          if [[ "$ART_NAME" =~ ^SPlayer-Next-Android-v(.+)-b([0-9]+)$ ]]; then
+            VER_NAME="${BASH_REMATCH[1]}"
+            VER_CODE="${BASH_REMATCH[2]}"
+          else
+            VER_NAME="$(grep -m1 'versionName' android-app/app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')"
+            VER_CODE="$(grep -m1 'versionCode' android-app/app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+          fi
+
+          TAG_NAME="android-v${VER_NAME}"
+          RELEASE_APK="$(find dist-apk-flat -type f -name '*release*.apk' -printf '%f\n' | head -n 1 || true)"
+          DEBUG_APK="$(find dist-apk-flat -type f -name '*debug*.apk' -printf '%f\n' | head -n 1 || true)"
+
+          echo "version_name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_apk=${RELEASE_APK}" >> "$GITHUB_OUTPUT"
+          echo "debug_apk=${DEBUG_APK}" >> "$GITHUB_OUTPUT"
+          echo "Publishing tag=${TAG_NAME}, version=${VER_NAME} (Build ${VER_CODE})"
+
+      - name: Publish GitHub Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          target_commitish: ${{ steps.source.outputs.head_sha }}
+          name: Android v${{ steps.meta.outputs.version_name }} (Build ${{ steps.meta.outputs.version_code }})
+          prerelease: true
+          make_latest: "false"
+          generate_release_notes: true
+          files: dist-apk-flat/*.apk
+          body: |
+            由 GitHub Actions 自动从 [Android APK Run #${{ steps.source.outputs.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ steps.source.outputs.run_id }}) 发布。
+
+            - 推荐安装 **`${{ steps.meta.outputs.release_apk }}`**（R8 瘦身版，复用 debug 签名可直接覆盖安装，不丢登录态与数据库）
+            - 备用调试包：**`${{ steps.meta.outputs.debug_apk }}`**
+            - 架构：`arm64-v8a`（Android 8.0+ / API 26+）
