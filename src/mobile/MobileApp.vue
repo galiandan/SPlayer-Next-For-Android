@@ -1813,13 +1813,13 @@ onUnmounted(() => {
             <!-- 标志性裸图标 3 键播控 -->
             <div class="am-transport">
               <button class="am-trans-btn side" title="上一曲" @click="skipPrev">
-                <MobileIcon name="prev" :size="36" />
+                <MobileIcon name="prev" :size="25" />
               </button>
               <button class="am-trans-btn main" title="播放/暂停" @click="togglePlay">
-                <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="48" />
+                <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="34" />
               </button>
               <button class="am-trans-btn side" title="下一曲" @click="skipNext">
-                <MobileIcon name="next" :size="36" />
+                <MobileIcon name="next" :size="25" />
               </button>
             </div>
 
@@ -3508,7 +3508,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 22px 24px;
+  padding: 4px 38px 20px;
 }
 
 .am-trans-btn {
@@ -3523,13 +3523,13 @@ button {
 }
 
 .am-trans-btn.side {
-  width: 58px;
-  height: 58px;
+  width: 46px;
+  height: 46px;
 }
 
 .am-trans-btn.main {
-  width: 70px;
-  height: 70px;
+  width: 56px;
+  height: 56px;
 }
 
 .am-trans-btn:active {
