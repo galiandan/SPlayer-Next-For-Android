@@ -94,8 +94,54 @@ export interface NativeSongCacheConfig {
   strategy: "lru" | "playCount" | "fifo";
   songBytes: number;
   songFiles: number;
+  lyricBytes?: number;
+  lyricCount?: number;
   totalPlays: number;
   uniquePlayedTracks: number;
+}
+
+/** 离线下载任务项 */
+export interface NativeDownloadItem {
+  taskId: string;
+  source: string;
+  trackId: string;
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl: string;
+  actualLevel: string;
+  bitrate: number;
+  filePath: string;
+  totalBytes: number;
+  downloadedBytes: number;
+  status: "queued" | "downloading" | "done" | "failed" | "canceled";
+  error: string;
+  track?: MobileQueueItem;
+  createdAt: number;
+}
+
+/** 本地自建歌单摘要 */
+export interface NativeLocalPlaylist {
+  id: string;
+  name: string;
+  createdAt: number;
+  trackCount: number;
+  coverUrl: string;
+}
+
+/** 听歌统计页数据 */
+export interface NativePlayStatsPage {
+  summary: {
+    todayListenedMs: number;
+    weekListenedMs: number;
+    totalListenedMs: number;
+    weekPlayCount: number;
+    totalPlayCount: number;
+    uniqueTracks: number;
+    streakDays: number;
+  };
+  recent: Array<{ track: MobileQueueItem; lastPlayedAt: number; playCount: number }>;
+  topTracks: Array<{ track: MobileQueueItem; playCount: number; lastPlayedAt: number }>;
 }
 
 /** 原生应用与 Rust 引擎状态信息 */
@@ -196,6 +242,29 @@ export interface SPlayerAndroidBridge {
   setDuckOnFocusLoss(enabled: boolean): void;
   getSongCacheConfig(): string;
   setSongCacheConfig(enabled: boolean, sizeLimitMb: number, strategy: string): string;
+  getPlayStats(limit: number): string;
+  getLyricCache(trackKey: string): string;
+  saveLyricCache(
+    trackKey: string,
+    format: string,
+    label: string,
+    content: string,
+    trans: string,
+    roma: string,
+  ): void;
+  isLocalFavorite(trackKey: string): boolean;
+  toggleLocalFavorite(itemJson: string): boolean;
+  getLocalFavorites(): string;
+  createLocalPlaylist(name: string): string;
+  deleteLocalPlaylist(playlistId: string): void;
+  getLocalPlaylists(): string;
+  addTrackToLocalPlaylist(playlistId: string, itemJson: string): void;
+  removeTrackFromLocalPlaylist(playlistId: string, trackKey: string): void;
+  getLocalPlaylistTracks(playlistId: string): string;
+  enqueueDownload(itemJson: string): void;
+  cancelDownload(taskId: string): void;
+  deleteDownload(taskId: string): void;
+  getDownloads(): string;
   getCacheStats(): string;
   clearCache(target: string): string;
   getAppInfo(): string;
@@ -214,6 +283,8 @@ declare global {
     __SPLAYER_STATE__?: (payload: NativePlaybackState) => void;
     __SPLAYER_HTTP_RESULT__?: (reqId: string, payload: NativeHttpResult) => void;
     __SPLAYER_NCM_AUTH__?: (cookie: string) => void;
+    __SPLAYER_LIKE_TOGGLED__?: (item: MobileQueueItem, liked: boolean) => void;
+    __SPLAYER_DOWNLOADS__?: (list: NativeDownloadItem[]) => void;
     __SPLAYER_NATIVE_SETTINGS__?: (payload: {
       fadeEnabled?: boolean;
       fadeDuration?: number;

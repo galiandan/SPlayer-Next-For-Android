@@ -8,12 +8,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
@@ -27,9 +33,9 @@ data class SongCacheHit(
 
 /** 缓存淘汰/保留策略 */
 object CacheStrategy {
-    const val LRU = "lru"           // 最近播放优先（淘汰最久未播放）
-    const val PLAY_COUNT = "playCount" // 播放次数优先（淘汰播放次数最少）
-    const val FIFO = "fifo"         // 最新缓存优先（淘汰最早缓存）
+    const val LRU = "lru"
+    const val PLAY_COUNT = "playCount"
+    const val FIFO = "fifo"
 
     fun normalize(raw: String?): String = when (raw) {
         PLAY_COUNT -> PLAY_COUNT
@@ -39,10 +45,9 @@ object CacheStrategy {
 }
 
 /**
- * 在线歌曲磁盘缓存与播放次数统计管理器
+ * 在线歌曲磁盘缓存、歌词离线缓存、本地收藏歌单、下载记录与播放历史统计管理器（SQLite）
  *
- * 复用 SPlayer-Next 桌面端 `song_cache` 与 `play_history` 表结构（SQLite），
- * 额外支持「最近播放 / 播放次数 / 缓存时间」三种淘汰策略与最大缓存上限控制
+ * 复用 SPlayer-Next 桌面端 `song_cache` 与 `play_history` 表结构
  */
 class SongCacheManager(private val context: Context) {
 
@@ -87,6 +92,78 @@ class SongCacheManager(private val context: Context) {
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_play_history_started ON play_history(started_at)")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_play_history_track ON play_history(source, track_id)")
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS lyric_cache (
+                    track_key TEXT PRIMARY KEY,
+                    format TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    trans TEXT,
+                    roma TEXT,
+                    cached_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS local_favorites (
+                    track_key TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    track_id TEXT NOT NULL,
+                    track_json TEXT NOT NULL,
+                    added_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS local_playlists (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS local_playlist_tracks (
+                    playlist_id TEXT NOT NULL,
+                    track_key TEXT NOT NULL,
+                    track_json TEXT NOT NULL,
+                    added_at INTEGER NOT NULL,
+                    PRIMARY KEY (playlist_id, track_key)
+                )
+                """.trimIndent()
+            )
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS downloads (
+                    task_id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    track_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    album TEXT NOT NULL,
+                    cover_url TEXT,
+                    requested_level TEXT,
+                    actual_level TEXT,
+                    bitrate INTEGER NOT NULL DEFAULT 0,
+                    file_path TEXT,
+                    total_bytes INTEGER NOT NULL DEFAULT 0,
+                    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    track_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -132,6 +209,9 @@ class SongCacheManager(private val context: Context) {
         else -> item.path.ifBlank { item.id }
     }
 
+    /** 统一生成跨会话稳定的曲目键（不含音质档位） */
+    fun stableKeyFor(item: QueueItem): String = "${item.source.lowercase()}:${trackIdFor(item)}"
+
     /** 生成包含平台与目标音质的唯一缓存键 */
     fun cacheKeyFor(item: QueueItem, requestedLevel: String): String {
         val tid = trackIdFor(item)
@@ -161,6 +241,7 @@ class SongCacheManager(private val context: Context) {
     /** 导出缓存配置、占用与播放次数统计 JSON */
     fun getConfigAndStatsJson(): JSONObject {
         val (bytes, count) = getDiskStats()
+        val (lyricBytes, lyricCount) = getLyricCacheStats()
         val (totalPlays, uniqueTracks) = getPlayStatsSummary()
         return JSONObject().apply {
             put("enabled", enabled)
@@ -168,6 +249,8 @@ class SongCacheManager(private val context: Context) {
             put("strategy", strategy)
             put("songBytes", bytes)
             put("songFiles", count)
+            put("lyricBytes", lyricBytes)
+            put("lyricCount", lyricCount)
             put("totalPlays", totalPlays)
             put("uniquePlayedTracks", uniqueTracks)
         }
@@ -209,27 +292,495 @@ class SongCacheManager(private val context: Context) {
         total to unique
     }
 
-    /** 记录一条播放历史（对齐上游 play_history 表，供按播放次数淘汰与统计复用） */
-    fun recordPlay(item: QueueItem, listenedMs: Long = 0L) {
+    /** 同步写入一条播放历史并返回行 ID，供后续回写 listened_ms */
+    fun recordPlay(item: QueueItem, listenedMs: Long = 0L): Long {
         val trackId = trackIdFor(item)
-        if (trackId.isBlank()) return
+        if (trackId.isBlank()) return -1L
         val source = item.source.lowercase()
+        val now = System.currentTimeMillis()
+        return synchronized(dbLock) {
+            runCatching {
+                val values = ContentValues().apply {
+                    put("track_id", trackId)
+                    put("source", source)
+                    put("started_at", now)
+                    put("listened_ms", listenedMs.coerceAtLeast(0L))
+                    put("track_json", item.toJson().toString())
+                }
+                dbHelper.writableDatabase.insert("play_history", null, values)
+            }.getOrDefault(-1L)
+        }
+    }
+
+    /** 更新指定播放记录的累计收听时长（毫秒） */
+    fun updatePlayListenedMs(rowId: Long, listenedMs: Long) {
+        if (rowId <= 0L || listenedMs <= 0L) return
+        scope.launch {
+            synchronized(dbLock) {
+                runCatching {
+                    val values = ContentValues().apply { put("listened_ms", listenedMs) }
+                    dbHelper.writableDatabase.update("play_history", values, "id = ?", arrayOf(rowId.toString()))
+                }
+            }
+        }
+    }
+
+    /** 聚合返回听歌统计页数据（汇总指标、最近播放与最常播放） */
+    fun getPlayStatsPageJson(limit: Int = 50): JSONObject {
+        val safeLimit = limit.coerceIn(10, 100)
+        val now = System.currentTimeMillis()
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = now
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val dayStart = cal.timeInMillis
+        val daysFromMonday = (cal.get(Calendar.DAY_OF_WEEK) + 5) % 7
+        val weekStart = dayStart - daysFromMonday * 86_400_000L
+
+        return synchronized(dbLock) {
+            val db = dbHelper.readableDatabase
+            fun scalarLong(sql: String, vararg args: String): Long {
+                db.rawQuery(sql, if (args.isEmpty()) null else args).use { c ->
+                    return if (c.moveToFirst()) c.getLong(0) else 0L
+                }
+            }
+
+            val todayMs = scalarLong("SELECT COALESCE(SUM(listened_ms), 0) FROM play_history WHERE started_at >= ?", dayStart.toString())
+            val weekMs = scalarLong("SELECT COALESCE(SUM(listened_ms), 0) FROM play_history WHERE started_at >= ?", weekStart.toString())
+            val totalMs = scalarLong("SELECT COALESCE(SUM(listened_ms), 0) FROM play_history")
+            val weekPlays = scalarLong("SELECT COUNT(*) FROM play_history WHERE started_at >= ?", weekStart.toString())
+            val totalPlays = scalarLong("SELECT COUNT(*) FROM play_history")
+            val uniqueTracks = scalarLong("SELECT COUNT(DISTINCT (source || ':' || track_id)) FROM play_history")
+
+            // 计算连续听歌天数
+            val days = mutableListOf<String>()
+            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            db.rawQuery("SELECT started_at FROM play_history ORDER BY started_at DESC LIMIT 1000", null).use { c ->
+                val seen = LinkedHashSet<String>()
+                while (c.moveToNext()) {
+                    seen.add(fmt.format(Date(c.getLong(0))))
+                }
+                days.addAll(seen)
+            }
+            val todayKey = fmt.format(Date(now))
+            val yesterdayKey = fmt.format(Date(now - 86_400_000L))
+            var streak = 0
+            if (days.isNotEmpty() && (days[0] == todayKey || days[0] == yesterdayKey)) {
+                val present = days.toSet()
+                val cursor = Calendar.getInstance().apply {
+                    timeInMillis = if (days[0] == todayKey) now else now - 86_400_000L
+                }
+                while (present.contains(fmt.format(cursor.time))) {
+                    streak++
+                    cursor.add(Calendar.DAY_OF_YEAR, -1)
+                }
+            }
+
+            // 最近播放（按曲目去重，保留最新一条）
+            val recentArr = JSONArray()
+            db.rawQuery(
+                """
+                SELECT track_json, MAX(started_at) AS last_at, COUNT(*) AS plays
+                FROM play_history
+                GROUP BY source, track_id
+                ORDER BY last_at DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(safeLimit.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    runCatching {
+                        val obj = JSONObject().apply {
+                            put("track", JSONObject(c.getString(0)))
+                            put("lastPlayedAt", c.getLong(1))
+                            put("playCount", c.getInt(2))
+                        }
+                        recentArr.put(obj)
+                    }
+                }
+            }
+
+            // 最常播放
+            val topArr = JSONArray()
+            db.rawQuery(
+                """
+                SELECT track_json, COUNT(*) AS plays, MAX(started_at) AS last_at
+                FROM play_history
+                GROUP BY source, track_id
+                ORDER BY plays DESC, last_at DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(safeLimit.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    runCatching {
+                        val obj = JSONObject().apply {
+                            put("track", JSONObject(c.getString(0)))
+                            put("playCount", c.getInt(1))
+                            put("lastPlayedAt", c.getLong(2))
+                        }
+                        topArr.put(obj)
+                    }
+                }
+            }
+
+            JSONObject().apply {
+                put("summary", JSONObject().apply {
+                    put("todayListenedMs", todayMs)
+                    put("weekListenedMs", weekMs)
+                    put("totalListenedMs", totalMs)
+                    put("weekPlayCount", weekPlays)
+                    put("totalPlayCount", totalPlays)
+                    put("uniqueTracks", uniqueTracks)
+                    put("streakDays", streak)
+                })
+                put("recent", recentArr)
+                put("topTracks", topArr)
+            }
+        }
+    }
+
+    // ==================== 歌词离线缓存 ====================
+
+    fun getLyricCache(trackKey: String): JSONObject? {
+        if (trackKey.isBlank()) return null
+        return synchronized(dbLock) {
+            var res: JSONObject? = null
+            runCatching {
+                dbHelper.readableDatabase.rawQuery(
+                    "SELECT format, label, content, trans, roma FROM lyric_cache WHERE track_key = ? LIMIT 1",
+                    arrayOf(trackKey)
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        res = JSONObject().apply {
+                            put("format", c.getString(0))
+                            put("label", c.getString(1))
+                            put("content", c.getString(2))
+                            put("trans", c.getString(3) ?: "")
+                            put("roma", c.getString(4) ?: "")
+                        }
+                    }
+                }
+            }
+            res
+        }
+    }
+
+    fun saveLyricCache(
+        trackKey: String,
+        format: String,
+        label: String,
+        content: String,
+        trans: String = "",
+        roma: String = "",
+    ) {
+        if (trackKey.isBlank() || content.isBlank()) return
         val now = System.currentTimeMillis()
         scope.launch {
             synchronized(dbLock) {
                 runCatching {
                     val values = ContentValues().apply {
-                        put("track_id", trackId)
-                        put("source", source)
-                        put("started_at", now)
-                        put("listened_ms", listenedMs.coerceAtLeast(0L))
-                        put("track_json", item.toJson().toString())
+                        put("track_key", trackKey)
+                        put("format", format)
+                        put("label", label)
+                        put("content", content)
+                        put("trans", trans)
+                        put("roma", roma)
+                        put("cached_at", now)
                     }
-                    dbHelper.writableDatabase.insert("play_history", null, values)
+                    dbHelper.writableDatabase.insertWithOnConflict(
+                        "lyric_cache",
+                        null,
+                        values,
+                        SQLiteDatabase.CONFLICT_REPLACE
+                    )
                 }
             }
         }
     }
+
+    fun getLyricCacheStats(): Pair<Long, Int> = synchronized(dbLock) {
+        var bytes = 0L
+        var count = 0
+        runCatching {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT COALESCE(SUM(LENGTH(content) + LENGTH(COALESCE(trans,'')) + LENGTH(COALESCE(roma,''))), 0), COUNT(*) FROM lyric_cache",
+                null
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    bytes = c.getLong(0)
+                    count = c.getInt(1)
+                }
+            }
+        }
+        bytes to count
+    }
+
+    fun clearLyricCache() {
+        synchronized(dbLock) {
+            runCatching { dbHelper.writableDatabase.delete("lyric_cache", null, null) }
+        }
+    }
+
+    // ==================== 本地红心收藏与自建歌单 ====================
+
+    fun isLocalFavorite(trackKey: String): Boolean {
+        if (trackKey.isBlank()) return false
+        return synchronized(dbLock) {
+            runCatching {
+                dbHelper.readableDatabase.rawQuery(
+                    "SELECT 1 FROM local_favorites WHERE track_key = ? LIMIT 1",
+                    arrayOf(trackKey)
+                ).use { it.moveToFirst() }
+            }.getOrDefault(false)
+        }
+    }
+
+    fun toggleLocalFavorite(item: QueueItem): Boolean {
+        val key = stableKeyFor(item)
+        if (key.isBlank()) return false
+        return synchronized(dbLock) {
+            val exists = runCatching {
+                dbHelper.readableDatabase.rawQuery(
+                    "SELECT 1 FROM local_favorites WHERE track_key = ? LIMIT 1",
+                    arrayOf(key)
+                ).use { it.moveToFirst() }
+            }.getOrDefault(false)
+            if (exists) {
+                dbHelper.writableDatabase.delete("local_favorites", "track_key = ?", arrayOf(key))
+                false
+            } else {
+                val values = ContentValues().apply {
+                    put("track_key", key)
+                    put("source", item.source.lowercase())
+                    put("track_id", trackIdFor(item))
+                    put("track_json", item.toJson().toString())
+                    put("added_at", System.currentTimeMillis())
+                }
+                dbHelper.writableDatabase.insertWithOnConflict(
+                    "local_favorites",
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_REPLACE
+                )
+                true
+            }
+        }
+    }
+
+    fun getLocalFavoritesJson(): JSONArray = synchronized(dbLock) {
+        val arr = JSONArray()
+        runCatching {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT track_json FROM local_favorites ORDER BY added_at DESC",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    runCatching { arr.put(JSONObject(c.getString(0))) }
+                }
+            }
+        }
+        arr
+    }
+
+    fun createLocalPlaylist(name: String): JSONObject {
+        val cleanName = name.trim().ifBlank { "新建歌单" }
+        val id = "local_pl_${UUID.randomUUID().toString().take(8)}"
+        val now = System.currentTimeMillis()
+        synchronized(dbLock) {
+            val values = ContentValues().apply {
+                put("id", id)
+                put("name", cleanName)
+                put("created_at", now)
+            }
+            dbHelper.writableDatabase.insert("local_playlists", null, values)
+        }
+        return JSONObject().apply {
+            put("id", id)
+            put("name", cleanName)
+            put("createdAt", now)
+            put("trackCount", 0)
+            put("coverUrl", "")
+        }
+    }
+
+    fun deleteLocalPlaylist(playlistId: String) {
+        synchronized(dbLock) {
+            dbHelper.writableDatabase.delete("local_playlist_tracks", "playlist_id = ?", arrayOf(playlistId))
+            dbHelper.writableDatabase.delete("local_playlists", "id = ?", arrayOf(playlistId))
+        }
+    }
+
+    fun getLocalPlaylistsJson(): JSONArray = synchronized(dbLock) {
+        val arr = JSONArray()
+        runCatching {
+            dbHelper.readableDatabase.rawQuery(
+                """
+                SELECT p.id, p.name, p.created_at, COUNT(t.track_key) AS cnt,
+                       (SELECT track_json FROM local_playlist_tracks WHERE playlist_id = p.id ORDER BY added_at DESC LIMIT 1) AS latest_json
+                FROM local_playlists p
+                LEFT JOIN local_playlist_tracks t ON t.playlist_id = p.id
+                GROUP BY p.id
+                ORDER BY p.created_at DESC
+                """.trimIndent(),
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val cover = c.getString(4)?.let { raw ->
+                        runCatching { JSONObject(raw).optString("coverUrl", "") }.getOrDefault("")
+                    } ?: ""
+                    arr.put(JSONObject().apply {
+                        put("id", c.getString(0))
+                        put("name", c.getString(1))
+                        put("createdAt", c.getLong(2))
+                        put("trackCount", c.getInt(3))
+                        put("coverUrl", cover)
+                    })
+                }
+            }
+        }
+        arr
+    }
+
+    fun addTrackToLocalPlaylist(playlistId: String, item: QueueItem) {
+        val key = stableKeyFor(item)
+        if (playlistId.isBlank() || key.isBlank()) return
+        synchronized(dbLock) {
+            val values = ContentValues().apply {
+                put("playlist_id", playlistId)
+                put("track_key", key)
+                put("track_json", item.toJson().toString())
+                put("added_at", System.currentTimeMillis())
+            }
+            dbHelper.writableDatabase.insertWithOnConflict(
+                "local_playlist_tracks",
+                null,
+                values,
+                SQLiteDatabase.CONFLICT_REPLACE
+            )
+        }
+    }
+
+    fun removeTrackFromLocalPlaylist(playlistId: String, trackKey: String) {
+        synchronized(dbLock) {
+            dbHelper.writableDatabase.delete(
+                "local_playlist_tracks",
+                "playlist_id = ? AND track_key = ?",
+                arrayOf(playlistId, trackKey)
+            )
+        }
+    }
+
+    fun getLocalPlaylistTracksJson(playlistId: String): JSONArray = synchronized(dbLock) {
+        val arr = JSONArray()
+        runCatching {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT track_json FROM local_playlist_tracks WHERE playlist_id = ? ORDER BY added_at DESC",
+                arrayOf(playlistId)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    runCatching { arr.put(JSONObject(c.getString(0))) }
+                }
+            }
+        }
+        arr
+    }
+
+    // ==================== 离线下载记录（供 DownloadManager 读写） ====================
+
+    fun upsertDownload(row: ContentValues) {
+        synchronized(dbLock) {
+            runCatching {
+                dbHelper.writableDatabase.insertWithOnConflict(
+                    "downloads",
+                    null,
+                    row,
+                    SQLiteDatabase.CONFLICT_REPLACE
+                )
+            }
+        }
+    }
+
+    fun updateDownloadProgress(taskId: String, downloaded: Long, total: Long, status: String, error: String = "") {
+        synchronized(dbLock) {
+            runCatching {
+                val values = ContentValues().apply {
+                    put("downloaded_bytes", downloaded)
+                    if (total > 0L) put("total_bytes", total)
+                    put("status", status)
+                    put("error", error)
+                }
+                dbHelper.writableDatabase.update("downloads", values, "task_id = ?", arrayOf(taskId))
+            }
+        }
+    }
+
+    fun findCompletedDownloadPath(taskId: String): String? = synchronized(dbLock) {
+        var path: String? = null
+        runCatching {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT file_path, status FROM downloads WHERE task_id = ? LIMIT 1",
+                arrayOf(taskId)
+            ).use { c ->
+                if (c.moveToFirst() && c.getString(1) == "done") {
+                    val p = c.getString(0)
+                    if (!p.isNullOrBlank() && File(p).exists()) path = p
+                }
+            }
+        }
+        path
+    }
+
+    fun getDownloadsJson(): JSONArray = synchronized(dbLock) {
+        val arr = JSONArray()
+        runCatching {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT task_id, source, track_id, title, artist, album, cover_url, actual_level, bitrate, file_path, total_bytes, downloaded_bytes, status, error, track_json, created_at FROM downloads ORDER BY created_at DESC",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    arr.put(JSONObject().apply {
+                        put("taskId", c.getString(0))
+                        put("source", c.getString(1))
+                        put("trackId", c.getString(2))
+                        put("title", c.getString(3))
+                        put("artist", c.getString(4))
+                        put("album", c.getString(5))
+                        put("coverUrl", c.getString(6) ?: "")
+                        put("actualLevel", c.getString(7) ?: "")
+                        put("bitrate", c.getInt(8))
+                        put("filePath", c.getString(9) ?: "")
+                        put("totalBytes", c.getLong(10))
+                        put("downloadedBytes", c.getLong(11))
+                        put("status", c.getString(12))
+                        put("error", c.getString(13) ?: "")
+                        put("track", runCatching { JSONObject(c.getString(14)) }.getOrNull())
+                        put("createdAt", c.getLong(15))
+                    })
+                }
+            }
+        }
+        arr
+    }
+
+    fun deleteDownloadRecord(taskId: String): String? = synchronized(dbLock) {
+        var filePath: String? = null
+        runCatching {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT file_path FROM downloads WHERE task_id = ? LIMIT 1",
+                arrayOf(taskId)
+            ).use { c ->
+                if (c.moveToFirst()) filePath = c.getString(0)
+            }
+            dbHelper.writableDatabase.delete("downloads", "task_id = ?", arrayOf(taskId))
+        }
+        filePath
+    }
+
+    // ==================== 在线歌曲 LRU/LFU/FIFO 磁盘缓存 ====================
 
     /** 查询指定缓存键是否命中且本地文件完整 */
     fun lookup(cacheKey: String): SongCacheHit? {
@@ -276,7 +827,6 @@ class SongCacheManager(private val context: Context) {
         return row
     }
 
-    /** 更新最近播放时间（供 LRU 策略使用） */
     private fun touchLastUsed(cacheKey: String) {
         val now = System.currentTimeMillis()
         scope.launch {
@@ -308,7 +858,7 @@ class SongCacheManager(private val context: Context) {
         }
     }
 
-    /** 后台异步缓存音频流（自动去重、拒绝 HTML/JSON 假音频、跳过试听片段并按策略淘汰） */
+    /** 后台异步缓存音频流 */
     fun scheduleDownload(item: QueueItem, cacheKey: String, info: ResolvedPlayUrl) {
         if (!enabled || cacheKey.isBlank() || info.isTrial || !info.url.startsWith("http")) return
         val source = item.source.lowercase()
@@ -412,7 +962,6 @@ class SongCacheManager(private val context: Context) {
         }
     }
 
-    /** 释放后台资源 */
     fun release() {
         downloadExecutor.shutdownNow()
     }
@@ -420,7 +969,6 @@ class SongCacheManager(private val context: Context) {
     private fun sizeLimitBytes(): Long =
         if (sizeLimitMb > 0) sizeLimitMb.toLong() * 1024L * 1024L else Long.MAX_VALUE
 
-    /** 按用户选择的淘汰策略（最近播放 / 播放次数 / 缓存时间）清理超限条目 */
     private fun evictIfNeeded() {
         val cap = sizeLimitBytes()
         if (cap == Long.MAX_VALUE) return
@@ -481,7 +1029,6 @@ class SongCacheManager(private val context: Context) {
         return total
     }
 
-    /** 启动时清理残留 .part、无记录孤儿文件与缺失文件的索引行 */
     private fun cleanupOrphans() {
         synchronized(dbLock) {
             val entries = cacheDir.listFiles() ?: return
@@ -490,7 +1037,7 @@ class SongCacheManager(private val context: Context) {
                     runCatching { f.delete() }
                 }
             }
-            val known = mutableMapOf<String, String>() // filename -> cache_key
+            val known = mutableMapOf<String, String>()
             runCatching {
                 dbHelper.readableDatabase.rawQuery(
                     "SELECT cache_key, filename FROM song_cache",
@@ -539,7 +1086,7 @@ class SongCacheManager(private val context: Context) {
 
     companion object {
         private const val DB_NAME = "splayer_cache.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val PREFS_NAME = "splayer_song_cache"
         private const val KEY_ENABLED = "enabled"
         private const val KEY_SIZE_LIMIT_MB = "size_limit_mb"

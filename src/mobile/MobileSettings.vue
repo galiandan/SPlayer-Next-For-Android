@@ -71,7 +71,7 @@ const emit = defineEmits<{
     sizeLimitMb: number,
     strategy: "lru" | "playCount" | "fifo",
   ): void;
-  (e: "clear-cache", target: "covers" | "tracks" | "songs" | "webview" | "all"): void;
+  (e: "clear-cache", target: "covers" | "tracks" | "songs" | "lyrics" | "webview" | "all"): void;
   (e: "clear-library-index"): void;
   (e: "export-prefs"): void;
   (e: "import-prefs", rawJson: string): void;
@@ -654,11 +654,29 @@ const submitImport = (): void => {
             <span class="ios-switch" :class="{ on: prefs.bgAlwaysBelow }" />
           </div>
           <div
-            class="am-table-row last"
+            class="am-table-row"
             @click="emit('patch-pref', 'useAMSpring', !prefs.useAMSpring)"
           >
             <span class="am-table-label">AMLL 弹簧滚动动画</span>
             <span class="ios-switch" :class="{ on: prefs.useAMSpring }" />
+          </div>
+          <div class="am-group-pad border-top">
+            <div class="ms-sub-caption">歌词繁简转换</div>
+            <div class="am-segmented inside">
+              <button
+                v-for="opt in [
+                  { value: 'none', label: '原样' },
+                  { value: 's2t', label: '简转繁' },
+                  { value: 't2s', label: '繁转简' },
+                ] as const"
+                :key="opt.value"
+                class="am-seg-item"
+                :class="{ active: prefs.cjkTransform === opt.value }"
+                @click="emit('patch-pref', 'cjkTransform', opt.value)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -953,6 +971,16 @@ const submitImport = (): void => {
           </div>
           <div class="am-table-row">
             <div class="ms-cache-text">
+              <span class="am-table-label">歌词离线缓存</span>
+              <span class="ms-cache-sub">
+                {{ formatBytes(songCacheConfig.lyricBytes || 0) }} ·
+                {{ songCacheConfig.lyricCount || 0 }} 首
+              </span>
+            </div>
+            <button class="ms-mini-action" @click="emit('clear-cache', 'lyrics')">清理</button>
+          </div>
+          <div class="am-table-row">
+            <div class="ms-cache-text">
               <span class="am-table-label">封面缩略图缓存</span>
               <span class="ms-cache-sub">
                 {{ formatBytes(cacheStats.coverBytes) }} · {{ cacheStats.coverFiles }} 个文件
@@ -1013,7 +1041,7 @@ const submitImport = (): void => {
           </button>
         </div>
         <p class="am-group-footer">
-          在线歌曲缓存与 play_history 播放次数均存储于 SQLite；歌词目前仍在线实时拉取
+          在线歌曲缓存、歌词缓存与 play_history 播放次数均存储于 SQLite
         </p>
       </div>
 

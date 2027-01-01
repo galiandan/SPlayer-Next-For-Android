@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -17,11 +18,15 @@ import android.media.AudioManager
 import android.os.Binder
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.MediaStore
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.util.LruCache
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -42,6 +47,8 @@ import top.imsyy.splayer.android.audio.PlayerSnapshot
 import top.imsyy.splayer.android.audio.TrackMetadata
 import top.imsyy.splayer.android.audio.optStr
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
@@ -127,6 +134,33 @@ class PlaybackService : Service() {
     private var focusRequest: AudioFocusRequest? = null
     lateinit var songCache: SongCacheManager
         private set
+    lateinit var downloadManager: DownloadManager
+        private set
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val coverBitmapCache = LruCache<String, Bitmap>(16)
+
+    // 精确收听时长统计（回写至 play_history.listened_ms）
+    @Volatile
+    private var currentPlayRowId: Long = -1L
+
+    @Volatile
+    private var playSegmentStartMs: Long = 0L
+
+    @Volatile
+    private var accumulatedListenedMs: Long = 0L
+
+    // 耳机线控单/双/三击判定
+    private var headsetClickCount = 0
+    private val headsetClickRunnable = Runnable {
+        val clicks = headsetClickCount
+        headsetClickCount = 0
+        when (clicks) {
+            1 -> if (getSnapshot().isPlaying) pause() else play()
+            2 -> skipNext(fromAuto = false)
+            else -> if (clicks >= 3) skipPrev()
+        }
+    }
 
     @Volatile
     private var currentMetadata: TrackMetadata? = null
@@ -181,6 +215,8 @@ class PlaybackService : Service() {
     var onTrackChanged: ((TrackMetadata, QueueItem?) -> Unit)? = null
     var onQueueChanged: ((JSONObject) -> Unit)? = null
     var onStateChanged: ((PlayerSnapshot) -> Unit)? = null
+    var onLikeToggled: ((QueueItem, Boolean) -> Unit)? = null
+    var onDownloadsChanged: ((JSONArray) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
 
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -218,6 +254,9 @@ class PlaybackService : Service() {
         super.onCreate()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         songCache = SongCacheManager(this)
+        downloadManager = DownloadManager(this, songCache).apply {
+            onChanged = { list -> onDownloadsChanged?.invoke(list) }
+        }
         loadServiceSettings()
         createNotificationChannel()
 
@@ -244,6 +283,25 @@ class PlaybackService : Service() {
                 override fun onSeekTo(pos: Long) = seek(pos / 1000.0)
                 override fun onSkipToNext() = skipNext(fromAuto = false)
                 override fun onSkipToPrevious() = skipPrev()
+                override fun onMediaButtonEvent(mediaButtonEvent: Intent): Boolean {
+                    val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                    }
+                    if (event != null &&
+                        (event.keyCode == KeyEvent.KEYCODE_HEADSETHOOK || event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) &&
+                        event.action == KeyEvent.ACTION_DOWN &&
+                        event.repeatCount == 0
+                    ) {
+                        headsetClickCount++
+                        mainHandler.removeCallbacks(headsetClickRunnable)
+                        mainHandler.postDelayed(headsetClickRunnable, 420L)
+                        return true
+                    }
+                    return super.onMediaButtonEvent(mediaButtonEvent)
+                }
             })
             isActive = true
         }
@@ -302,18 +360,22 @@ class PlaybackService : Service() {
             }
             ACTION_PREV -> skipPrev()
             ACTION_NEXT -> skipNext(fromAuto = false)
+            ACTION_LIKE -> toggleCurrentLike()
             ACTION_STOP -> stopPlayback()
         }
         return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        flushListenedTime()
         savePlaybackState()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        flushListenedTime()
         savePlaybackState()
+        mainHandler.removeCallbacks(headsetClickRunnable)
         if (noisyReceiverRegistered) {
             unregisterReceiver(noisyReceiver)
             noisyReceiverRegistered = false
@@ -325,6 +387,7 @@ class PlaybackService : Service() {
         if (handle != 0L) {
             NativeAudioEngine.nativeDestroy(handle)
         }
+        downloadManager.release()
         songCache.release()
         scope.cancel()
         super.onDestroy()
@@ -474,34 +537,52 @@ class PlaybackService : Service() {
             onError?.invoke("Rust 音频引擎初始化失败$detail")
             return
         }
+        flushListenedTime()
+        currentPlayRowId = -1L
+        accumulatedListenedMs = 0L
+        playSegmentStartMs = 0L
         currentItem = item
         pendingResumePositionSec = null
         var resolvedInfo: ResolvedPlayUrl? = null
         var usedCacheKey: String? = null
         var usedCacheFilename: String? = null
         var pendingDownloadKey: String? = null
+        var usedOfflineDownload = false
         val isOnlineSource = item.source.lowercase() in setOf("ncm", "qm", "kg") && !item.path.startsWith("http")
 
         var resolvedSource = when {
             !isOnlineSource -> item.path
             else -> {
-                val cacheKey = songCache.cacheKeyFor(item, PlatformHttp.ncmQuality)
-                val hit = songCache.lookup(cacheKey)
-                if (hit != null) {
-                    usedCacheKey = hit.cacheKey
-                    usedCacheFilename = hit.filename
-                    resolvedInfo = hit.qualityInfo
-                    hit.filePath
-                } else {
-                    val info = PlatformHttp.resolveOnlinePlayInfo(
-                        item.source,
-                        item.songId,
-                        item.songMid,
-                        item.songHash
+                val downloadedPath = downloadManager.findDownloadedPath(item)
+                if (downloadedPath != null) {
+                    usedOfflineDownload = true
+                    resolvedInfo = ResolvedPlayUrl(
+                        url = downloadedPath,
+                        requestedLevel = PlatformHttp.ncmQuality,
+                        actualLevel = PlatformHttp.ncmQuality,
+                        size = File(downloadedPath).length(),
+                        source = "download",
                     )
-                    resolvedInfo = info
-                    pendingDownloadKey = cacheKey
-                    info.url
+                    downloadedPath
+                } else {
+                    val cacheKey = songCache.cacheKeyFor(item, PlatformHttp.ncmQuality)
+                    val hit = songCache.lookup(cacheKey)
+                    if (hit != null) {
+                        usedCacheKey = hit.cacheKey
+                        usedCacheFilename = hit.filename
+                        resolvedInfo = hit.qualityInfo
+                        hit.filePath
+                    } else {
+                        val info = PlatformHttp.resolveOnlinePlayInfo(
+                            item.source,
+                            item.songId,
+                            item.songMid,
+                            item.songHash
+                        )
+                        resolvedInfo = info
+                        pendingDownloadKey = cacheKey
+                        info.url
+                    }
                 }
             }
         }
@@ -556,13 +637,15 @@ class PlaybackService : Service() {
             NativeAudioEngine.nativeSeek(handle, startPosSec)
         }
 
-        // 记录真实播放次数与时间（对齐上游 play_history，供「播放次数」策略淘汰与统计复用）
-        songCache.recordPlay(item)
+        // 记录真实播放次数与时间（对齐上游 play_history）
+        currentPlayRowId = songCache.recordPlay(item)
+        accumulatedListenedMs = 0L
+        playSegmentStartMs = System.currentTimeMillis()
 
-        // 缓存未命中时在后台异步落盘，不影响首帧起播延迟
+        // 缓存未命中且非离线下载文件时在后台异步落盘
         val dlKey = pendingDownloadKey
         val dlInfo = resolvedInfo
-        if (dlKey != null && dlInfo != null) {
+        if (!usedOfflineDownload && dlKey != null && dlInfo != null) {
             songCache.scheduleDownload(item, dlKey, dlInfo)
         }
 
@@ -584,6 +667,9 @@ class PlaybackService : Service() {
         updateMediaSessionMetadata(merged)
         updatePlaybackState()
         promoteForeground(buildNotification(merged, true))
+        if (merged.coverPath.isNullOrBlank() && item.coverUrl.startsWith("http")) {
+            loadOnlineCoverForNotification(item.coverUrl, merged, true)
+        }
         onTrackChanged?.invoke(merged, item)
     }
 
@@ -685,6 +771,9 @@ class PlaybackService : Service() {
         scope.launch {
             requestAudioFocus()
             val ok = NativeAudioEngine.nativePlay(handle)
+            if (ok && playSegmentStartMs == 0L) {
+                playSegmentStartMs = System.currentTimeMillis()
+            }
             pushStateSnapshot()
             updatePlaybackState()
             if (ok) {
@@ -696,6 +785,7 @@ class PlaybackService : Service() {
     fun pause() {
         val handle = engineHandle.get()
         if (handle == 0L) return
+        flushListenedTime()
         scope.launch {
             NativeAudioEngine.nativePause(handle)
             val snap = pushStateSnapshot()
@@ -711,6 +801,7 @@ class PlaybackService : Service() {
     fun stopPlayback() {
         val handle = engineHandle.get()
         if (handle == 0L) return
+        flushListenedTime()
         scope.launch {
             val pos = getSnapshot().position
             savePlaybackState(pos)
@@ -720,6 +811,36 @@ class PlaybackService : Service() {
             updatePlaybackState()
             ServiceCompat.stopForeground(this@PlaybackService, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
+    }
+
+    private fun flushListenedTime() {
+        val start = playSegmentStartMs
+        if (start > 0L) {
+            val delta = (System.currentTimeMillis() - start).coerceAtLeast(0L)
+            accumulatedListenedMs += delta
+            playSegmentStartMs = 0L
+        }
+        val rowId = currentPlayRowId
+        val total = accumulatedListenedMs
+        if (rowId > 0L && total > 0L) {
+            songCache.updatePlayListenedMs(rowId, total)
+        }
+    }
+
+    /** 切换当前播放曲目的红心收藏状态并刷新通知栏图标 */
+    fun toggleCurrentLike() {
+        val item = currentItem ?: return
+        val liked = songCache.toggleLocalFavorite(item)
+        refreshNotification()
+        onLikeToggled?.invoke(item, liked)
+    }
+
+    /** 主动刷新通知栏（用于喜欢状态变更或在线封面下载完成后更新） */
+    fun refreshNotification() {
+        val meta = currentMetadata ?: return
+        val isPlaying = getSnapshot().isPlaying
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification(meta, isPlaying))
     }
 
     fun seek(positionSec: Double) {
@@ -1057,19 +1178,70 @@ class PlaybackService : Service() {
         focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
     }
 
+    private fun resolveCoverBitmap(meta: TrackMetadata): Bitmap? {
+        meta.coverPath?.let { path ->
+            coverBitmapCache.get(path)?.let { return it }
+            val file = File(path)
+            if (file.exists()) {
+                BitmapFactory.decodeFile(path)?.let {
+                    coverBitmapCache.put(path, it)
+                    return it
+                }
+            }
+        }
+        val url = currentItem?.coverUrl.orEmpty()
+        if (url.startsWith("http")) {
+            coverBitmapCache.get(url)?.let { return it }
+        }
+        return null
+    }
+
+    private fun loadOnlineCoverForNotification(coverUrl: String, meta: TrackMetadata, isPlaying: Boolean) {
+        if (coverBitmapCache.get(coverUrl) != null) return
+        scope.launch {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(coverUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    instanceFollowRedirects = true
+                }
+                if (conn.responseCode in 200..299) {
+                    val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) } ?: return@launch
+                    val scaled = if (bmp.width > 300 || bmp.height > 300) {
+                        val ratio = 300f / maxOf(bmp.width, bmp.height).toFloat()
+                        Bitmap.createScaledBitmap(
+                            bmp,
+                            (bmp.width * ratio).toInt().coerceAtLeast(1),
+                            (bmp.height * ratio).toInt().coerceAtLeast(1),
+                            true
+                        )
+                    } else {
+                        bmp
+                    }
+                    coverBitmapCache.put(coverUrl, scaled)
+                    if (currentItem?.coverUrl == coverUrl) {
+                        updateMediaSessionMetadata(meta)
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.notify(NOTIFICATION_ID, buildNotification(meta, getSnapshot().isPlaying))
+                    }
+                }
+            } catch (_: Exception) {
+                // 封面拉取失败不影响播放与通知
+            } finally {
+                conn?.disconnect()
+            }
+        }
+    }
+
     private fun updateMediaSessionMetadata(meta: TrackMetadata) {
         val builder = MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, meta.title)
             .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, meta.artist)
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, meta.album)
             .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, (meta.duration * 1000).toLong())
-        meta.coverPath?.let { path ->
-            val file = File(path)
-            if (file.exists()) {
-                BitmapFactory.decodeFile(path)?.let {
-                    builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, it)
-                }
-            }
+        resolveCoverBitmap(meta)?.let {
+            builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, it)
         }
         mediaSession.setMetadata(builder.build())
     }
@@ -1134,6 +1306,13 @@ class PlaybackService : Service() {
             Intent(this, PlaybackService::class.java).setAction(ACTION_NEXT),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val likeIntent = PendingIntent.getService(
+            this,
+            4,
+            Intent(this, PlaybackService::class.java).setAction(ACTION_LIKE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val isLiked = currentItem?.let { songCache.isLocalFavorite(songCache.stableKeyFor(it)) } ?: false
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
@@ -1142,6 +1321,11 @@ class PlaybackService : Service() {
             .setContentIntent(openIntent)
             .setOngoing(isPlaying)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(
+                if (isLiked) android.R.drawable.btn_star_big_on else android.R.drawable.btn_star_big_off,
+                if (isLiked) "取消喜欢" else "喜欢",
+                likeIntent
+            )
             .addAction(android.R.drawable.ic_media_previous, "上一曲", prevIntent)
             .addAction(
                 if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
@@ -1152,15 +1336,10 @@ class PlaybackService : Service() {
             .setStyle(
                 MediaStyle()
                     .setMediaSession(mediaSession.sessionToken)
-                    .setShowActionsInCompactView(0, 1, 2)
+                    .setShowActionsInCompactView(1, 2, 3)
             )
 
-        meta.coverPath?.let { path ->
-            val file = File(path)
-            if (file.exists()) {
-                BitmapFactory.decodeFile(path)?.let { builder.setLargeIcon(it) }
-            }
-        }
+        resolveCoverBitmap(meta)?.let { builder.setLargeIcon(it) }
 
         return builder.build()
     }
@@ -1171,6 +1350,7 @@ class PlaybackService : Service() {
         const val ACTION_PREV = "top.imsyy.splayer.android.PREV"
         const val ACTION_TOGGLE = "top.imsyy.splayer.android.TOGGLE"
         const val ACTION_NEXT = "top.imsyy.splayer.android.NEXT"
+        const val ACTION_LIKE = "top.imsyy.splayer.android.LIKE"
         const val ACTION_STOP = "top.imsyy.splayer.android.STOP"
     }
 }

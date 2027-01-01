@@ -19,7 +19,10 @@ import {
   type MobileQueueItem,
   type NativeAppInfo,
   type NativeCacheStats,
+  type NativeDownloadItem,
+  type NativeLocalPlaylist,
   type NativePlaybackState,
+  type NativePlayStatsPage,
   type NativeQualityInfo,
   type NativeQueueState,
   type NativeScannedTrack,
@@ -29,6 +32,7 @@ import {
 import {
   fetchNcmAccount,
   fetchNcmDailySongs,
+  fetchNcmLikeIds,
   fetchNcmPlaylists,
   fetchNcmPlaylistTracks,
   fetchNcmUserPlaylists,
@@ -36,14 +40,19 @@ import {
   matchBestOnlineLyric,
   searchLyricCandidates,
   searchOnline,
+  setNcmLike,
+  updateNcmPlaylistTrack,
   type LyricCandidate,
   type NcmProfile,
   type NcmUserPlaylist,
   type OnlinePlatform,
   type OnlinePlaylist,
 } from "./platformApi";
+import { convertLyricLinesCjk } from "./cjkConvert";
+import MobileDownloadsView from "./MobileDownloadsView.vue";
 import MobileIcon from "./MobileIcon.vue";
 import MobileSettings from "./MobileSettings.vue";
+import MobileStatsView from "./MobileStatsView.vue";
 import {
   createDefaultMobilePrefs,
   formatBytes,
@@ -56,7 +65,16 @@ import {
 
 type TabKey = "library" | "discover" | "search" | "account";
 type LibraryView = "songs" | "albums" | "artists" | "folders";
-type DrawerKind = "none" | "queue" | "dsp" | "lyric" | "url" | "more" | "cookie" | "quality";
+type DrawerKind =
+  | "none"
+  | "queue"
+  | "dsp"
+  | "lyric"
+  | "url"
+  | "more"
+  | "cookie"
+  | "quality"
+  | "addToPlaylist";
 
 const NCM_QUALITY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
   { key: "standard", label: "标准", desc: "128 kbps · 省流量" },
@@ -355,6 +373,122 @@ const subscribedPlaylists = computed(() =>
   ncmPlaylists.value.filter((p) => p.subscribed || p.creatorId !== ncmProfile.value?.userId),
 );
 
+// 繁简转换后的歌词行
+const displayLyricLines = computed(() =>
+  convertLyricLinesCjk(lyricLines.value, mobilePrefs.value.cjkTransform),
+);
+
+// 逐曲歌词时间轴偏移微调（持久化于 localStorage）
+const LYRIC_OFFSET_KEY = "splayer_lyric_offsets_v1";
+const lyricOffsetMs = ref(0);
+let currentStableTrackKey = "";
+const readAllLyricOffsets = (): Record<string, number> => {
+  try {
+    const raw = localStorage.getItem(LYRIC_OFFSET_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+};
+const loadLyricOffset = (key: string): void => {
+  if (!key) {
+    lyricOffsetMs.value = 0;
+    return;
+  }
+  const map = readAllLyricOffsets();
+  const saved = map[key];
+  lyricOffsetMs.value = typeof saved === "number" && Number.isFinite(saved) ? saved : 0;
+};
+const saveLyricOffset = (key: string, offsetMs: number): void => {
+  if (!key) return;
+  try {
+    const map = readAllLyricOffsets();
+    if (offsetMs === 0) delete map[key];
+    else map[key] = offsetMs;
+    const keys = Object.keys(map);
+    if (keys.length > 300) {
+      delete map[keys[0]];
+    }
+    localStorage.setItem(LYRIC_OFFSET_KEY, JSON.stringify(map));
+  } catch {
+    // 忽略存储异常
+  }
+};
+const syncAmllTime = (engineTimeMs: number, force = false): void => {
+  const adjusted = Math.max(0, engineTimeMs + lyricOffsetMs.value);
+  amllRef.value?.setCurrentTime(adjusted, force);
+};
+const adjustLyricOffset = (deltaMs: number): void => {
+  const next = Math.max(-10000, Math.min(10000, Math.round((lyricOffsetMs.value + deltaMs) / 100) * 100));
+  lyricOffsetMs.value = next;
+  saveLyricOffset(currentStableTrackKey, next);
+  syncAmllTime(getCurrentTime(), true);
+};
+const resetLyricOffset = (): void => {
+  lyricOffsetMs.value = 0;
+  saveLyricOffset(currentStableTrackKey, 0);
+  syncAmllTime(getCurrentTime(), true);
+};
+
+// 红心喜欢、本地歌单、听歌统计与离线下载状态
+const ncmLikeIds = ref<Set<string>>(new Set());
+const localFavoriteKeys = ref<Set<string>>(new Set());
+const localFavoritesList = shallowRef<MobileQueueItem[]>([]);
+const localPlaylists = ref<NativeLocalPlaylist[]>([]);
+const playlistTargetTrack = ref<MobileQueueItem | null>(null);
+const newPlaylistName = ref("");
+const accountSubView = ref<"none" | "stats" | "downloads" | "localFavorites" | "localPlaylist">(
+  "none",
+);
+const activeLocalPlaylist = ref<NativeLocalPlaylist | null>(null);
+const statsInitialTab = ref<"recent" | "top">("recent");
+const playStatsData = ref<NativePlayStatsPage>({
+  summary: {
+    todayListenedMs: 0,
+    weekListenedMs: 0,
+    totalListenedMs: 0,
+    weekPlayCount: 0,
+    totalPlayCount: 0,
+    uniqueTracks: 0,
+    streakDays: 0,
+  },
+  recent: [],
+  topTracks: [],
+});
+const downloads = ref<NativeDownloadItem[]>([]);
+
+/** 生成与 Kotlin SongCacheManager.stableKeyFor 一致的跨会话稳定键 */
+const stableTrackKey = (item: MobileQueueItem | null | undefined): string => {
+  if (!item) return "";
+  const src = (item.source || "").toLowerCase();
+  let tid = item.id;
+  if (src === "ncm") tid = item.songId || item.id;
+  else if (src === "qm") tid = item.songMid || item.songId || item.id;
+  else if (src === "kg") tid = item.songHash || item.songId || item.id;
+  else tid = item.path || item.id;
+  return `${src}:${tid}`;
+};
+
+const isTrackLiked = (item: MobileQueueItem | null | undefined): boolean => {
+  if (!item) return false;
+  if (item.source === "ncm" && ncmLoggedIn.value && item.songId && ncmLikeIds.value.has(item.songId)) {
+    return true;
+  }
+  return localFavoriteKeys.value.has(stableTrackKey(item));
+};
+
+const isTrackDownloaded = (item: MobileQueueItem | null | undefined): boolean => {
+  if (!item) return false;
+  const key = stableTrackKey(item);
+  return downloads.value.some((d) => d.status === "done" && d.taskId === key);
+};
+
+const activeDownloadCount = computed(
+  () => downloads.value.filter((d) => d.status === "queued" || d.status === "downloading").length,
+);
+
+const doneDownloadCount = computed(() => downloads.value.filter((d) => d.status === "done").length);
+
 // 歌词手动滑动 3.5 秒自动回弹
 const showReturnToCurrent = ref(false);
 let isTouchingLyrics = false;
@@ -483,6 +617,8 @@ const qualityBadgeText = computed(() => {
   return "";
 });
 
+const isCurrentLiked = computed(() => isTrackLiked(currentQueueItem.value));
+
 const qualityDetailSummary = computed(() => {
   const info = currentQualityInfo.value;
   if (!info) return "";
@@ -491,6 +627,7 @@ const qualityDetailSummary = computed(() => {
   const size = formatFileSizeMB(info.size);
   if (br) parts.push(br);
   if (size) parts.push(size);
+  if (info.source === "download") parts.push("已下载");
   if (info.source === "cache") parts.push("已缓存");
   if (info.source === "outer") parts.push("外链");
   return parts.join(" · ");
@@ -579,7 +716,7 @@ const returnToCurrentLyric = (): void => {
   const player = amllRef.value?.lyricPlayer;
   if (!player) return;
   player.resetScroll();
-  player.setCurrentTime(getCurrentTime(), true);
+  syncAmllTime(getCurrentTime(), true);
 };
 
 const scheduleLyricReturn = (): void => {
@@ -716,7 +853,7 @@ const applyRawLyric = (
     if (options?.asOriginal) {
       originalLyricSnapshot.value = { lines, sourceLabel };
     }
-    amllRef.value?.setCurrentTime(getCurrentTime(), true);
+    syncAmllTime(getCurrentTime(), true);
     return true;
   } catch (err) {
     console.warn("[mobile-lyric] 解析歌词失败:", err);
@@ -724,9 +861,40 @@ const applyRawLyric = (
   }
 };
 
-/** 自动读取本地内嵌/外置歌词，无歌词时按平台或关键词自动匹配在线逐字歌词 */
+/** 尝试读取 SQLite 离线缓存歌词 */
+const loadCachedLyric = (
+  stableKey: string,
+): { format: string; label: string; content: string; trans: string; roma: string } | null => {
+  if (!stableKey) return null;
+  const raw = getAndroidBridge()?.getLyricCache(stableKey);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      format?: string;
+      label?: string;
+      content?: string;
+      trans?: string;
+      roma?: string;
+    };
+    if (!parsed.content?.trim()) return null;
+    return {
+      format: parsed.format || "lrc",
+      label: parsed.label || "离线缓存",
+      content: parsed.content,
+      trans: parsed.trans || "",
+      roma: parsed.roma || "",
+    };
+  } catch {
+    return null;
+  }
+};
+
+/** 自动读取本地内嵌/外置歌词，或 SQLite 缓存歌词，未命中时再拉取在线逐字歌词 */
 const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
   const item = meta.queueItem ?? currentQueueItem.value;
+  const stableKey = stableTrackKey(item);
+  currentStableTrackKey = stableKey;
+  loadLyricOffset(stableKey);
   const trackKey = `${item?.id ?? ""}|${meta.title ?? ""}|${meta.artist ?? ""}`;
   if (trackKey === lastLyricTrackKey && lyricLines.value.length > 0) return;
   lastLyricTrackKey = trackKey;
@@ -738,6 +906,18 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
   lyricCandidates.value = [];
   clearLyricReturnTimer();
   showReturnToCurrent.value = false;
+
+  // 优先命中用户手动选过或之前缓存的离线歌词
+  const cached = loadCachedLyric(stableKey);
+  if (cached) {
+    if (
+      applyRawLyric(cached.content, cached.label, cached.format, cached.trans, cached.roma, {
+        asOriginal: true,
+      })
+    ) {
+      return;
+    }
+  }
 
   const rank = (fmt: string): number => {
     const lower = fmt.toLowerCase();
@@ -792,9 +972,22 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
           ).catch(() => null);
     matchingLyric.value = false;
     if (trackKey === lastLyricTrackKey && online) {
-      applyRawLyric(online.content, online.label, online.format, online.trans, online.roma, {
-        asOriginal: true,
-      });
+      if (
+        applyRawLyric(online.content, online.label, online.format, online.trans, online.roma, {
+          asOriginal: true,
+        })
+      ) {
+        if (stableKey) {
+          getAndroidBridge()?.saveLyricCache(
+            stableKey,
+            online.format,
+            online.label,
+            online.content,
+            online.trans || "",
+            online.roma || "",
+          );
+        }
+      }
     }
     return;
   }
@@ -809,9 +1002,22 @@ const resolveTrackLyric = async (meta: NativeTrackMeta): Promise<void> => {
     ).catch(() => null);
     matchingLyric.value = false;
     if (trackKey === lastLyricTrackKey && matched) {
-      applyRawLyric(matched.content, matched.label, matched.format, matched.trans, matched.roma, {
-        asOriginal: true,
-      });
+      if (
+        applyRawLyric(matched.content, matched.label, matched.format, matched.trans, matched.roma, {
+          asOriginal: true,
+        })
+      ) {
+        if (stableKey) {
+          getAndroidBridge()?.saveLyricCache(
+            stableKey,
+            matched.format,
+            matched.label,
+            matched.content,
+            matched.trans || "",
+            matched.roma || "",
+          );
+        }
+      }
     }
   }
 };
@@ -848,7 +1054,7 @@ const openLyricSheet = (): void => {
   }
 };
 
-/** 应用选中的在线歌词候选（保留原歌词与历史栈支持随时回滚） */
+/** 应用选中的在线歌词候选（保留原歌词与历史栈支持随时回滚，并写入离线缓存） */
 const applyLyricCandidate = async (cand: LyricCandidate): Promise<void> => {
   applyingCandidateId.value = cand.id;
   try {
@@ -862,6 +1068,16 @@ const applyLyricCandidate = async (cand: LyricCandidate): Promise<void> => {
         saveHistory: true,
       })
     ) {
+      if (currentStableTrackKey) {
+        getAndroidBridge()?.saveLyricCache(
+          currentStableTrackKey,
+          online.format,
+          online.label,
+          online.content,
+          online.trans || "",
+          online.roma || "",
+        );
+      }
       playerCenterMode.value = "lyric";
       activeDrawer.value = "none";
       showToast(`已切换为 ${online.label}（可在菜单回滚）`);
@@ -883,7 +1099,7 @@ const rollbackPreviousLyric = (): void => {
   showReturnToCurrent.value = false;
   lyricLines.value = prev.lines;
   lyricSourceLabel.value = prev.sourceLabel;
-  amllRef.value?.setCurrentTime(getCurrentTime(), true);
+  syncAmllTime(getCurrentTime(), true);
   showToast(prev.sourceLabel ? `已回滚到 ${prev.sourceLabel}` : "已回滚为无歌词");
 };
 
@@ -896,11 +1112,11 @@ const restoreOriginalLyric = (): void => {
   showReturnToCurrent.value = false;
   lyricLines.value = orig.lines;
   lyricSourceLabel.value = orig.sourceLabel;
-  amllRef.value?.setCurrentTime(getCurrentTime(), true);
+  syncAmllTime(getCurrentTime(), true);
   showToast(`已恢复原歌词（${orig.sourceLabel}）`);
 };
 
-/** 加载已登录 NCM 账号信息与用户歌单 */
+/** 加载已登录 NCM 账号信息、用户歌单与红心列表 */
 const loadNcmAccountData = async (): Promise<void> => {
   loadingAccount.value = true;
   try {
@@ -908,11 +1124,17 @@ const loadNcmAccountData = async (): Promise<void> => {
     if (!profile) {
       ncmProfile.value = null;
       ncmPlaylists.value = [];
+      ncmLikeIds.value = new Set();
       return;
     }
     ncmLoggedIn.value = true;
     ncmProfile.value = profile;
-    ncmPlaylists.value = await fetchNcmUserPlaylists(profile.userId);
+    const [pls, likes] = await Promise.all([
+      fetchNcmUserPlaylists(profile.userId),
+      fetchNcmLikeIds(profile.userId).catch(() => new Set<string>()),
+    ]);
+    ncmPlaylists.value = pls;
+    ncmLikeIds.value = likes;
   } catch {
     showToast("拉取 NCM 账号信息失败");
   } finally {
@@ -938,12 +1160,17 @@ const handleLogoutNcm = (): void => {
   ncmLoggedIn.value = false;
   ncmProfile.value = null;
   ncmPlaylists.value = [];
-  accountPlaylist.value = null;
-  accountPlaylistTracks.value = [];
+  ncmLikeIds.value = new Set();
+  if (accountSubView.value === "none") {
+    accountPlaylist.value = null;
+    accountPlaylistTracks.value = [];
+  }
   showToast("已退出 NCM 登录");
 };
 
 const openAccountPlaylist = async (pl: NcmUserPlaylist): Promise<void> => {
+  accountSubView.value = "none";
+  activeLocalPlaylist.value = null;
   accountPlaylist.value = {
     id: pl.id,
     name: pl.name,
@@ -962,6 +1189,8 @@ const openAccountPlaylist = async (pl: NcmUserPlaylist): Promise<void> => {
 };
 
 const openDailyRecommend = async (): Promise<void> => {
+  accountSubView.value = "none";
+  activeLocalPlaylist.value = null;
   accountPlaylist.value = {
     id: "daily",
     name: "每日推荐",
@@ -978,6 +1207,250 @@ const openDailyRecommend = async (): Promise<void> => {
   } finally {
     loadingAccountTracks.value = false;
   }
+};
+
+// ==================== 本地收藏、本地歌单、听歌统计与离线下载 ====================
+const refreshLocalCollections = (): void => {
+  const bridge = getAndroidBridge();
+  if (!bridge) return;
+  try {
+    const rawFavs = bridge.getLocalFavorites();
+    const favs = rawFavs ? (JSON.parse(rawFavs) as MobileQueueItem[]) : [];
+    localFavoritesList.value = favs;
+    localFavoriteKeys.value = new Set(favs.map((it) => stableTrackKey(it)));
+  } catch {
+    // 忽略解析异常
+  }
+  try {
+    const rawPls = bridge.getLocalPlaylists();
+    localPlaylists.value = rawPls ? (JSON.parse(rawPls) as NativeLocalPlaylist[]) : [];
+  } catch {
+    // 忽略解析异常
+  }
+};
+
+const refreshPlayStats = (): void => {
+  const raw = getAndroidBridge()?.getPlayStats(50);
+  if (!raw) return;
+  try {
+    playStatsData.value = JSON.parse(raw) as NativePlayStatsPage;
+  } catch {
+    // 忽略解析异常
+  }
+};
+
+const refreshDownloads = (): void => {
+  const raw = getAndroidBridge()?.getDownloads();
+  if (!raw) return;
+  try {
+    downloads.value = JSON.parse(raw) as NativeDownloadItem[];
+  } catch {
+    // 忽略解析异常
+  }
+};
+
+const toggleLikeTrack = async (item: MobileQueueItem | null | undefined): Promise<void> => {
+  if (!item) return;
+  const key = stableTrackKey(item);
+  const nextLiked = !isTrackLiked(item);
+  const bridge = getAndroidBridge();
+  if (bridge) {
+    const curLocal = bridge.isLocalFavorite(key);
+    if (curLocal !== nextLiked) {
+      bridge.toggleLocalFavorite(JSON.stringify(item));
+    }
+    refreshLocalCollections();
+  } else {
+    const next = new Set(localFavoriteKeys.value);
+    if (nextLiked) next.add(key);
+    else next.delete(key);
+    localFavoriteKeys.value = next;
+  }
+  if (accountSubView.value === "localFavorites") {
+    accountPlaylistTracks.value = localFavoritesList.value;
+  }
+  if (item.source === "ncm" && ncmLoggedIn.value && item.songId) {
+    const ok = await setNcmLike(item.songId, nextLiked).catch(() => false);
+    if (ok) {
+      const next = new Set(ncmLikeIds.value);
+      if (nextLiked) next.add(item.songId);
+      else next.delete(item.songId);
+      ncmLikeIds.value = next;
+    } else {
+      showToast(nextLiked ? "已加入本地收藏（NCM 同步失败）" : "已取消本地收藏（NCM 同步失败）");
+      return;
+    }
+  }
+  showToast(nextLiked ? "已加入喜欢" : "已取消喜欢");
+};
+
+const openAddToPlaylist = (item: MobileQueueItem | null | undefined): void => {
+  if (!item) return;
+  playlistTargetTrack.value = item;
+  newPlaylistName.value = "";
+  refreshLocalCollections();
+  activeDrawer.value = "addToPlaylist";
+};
+
+const addTrackToLocalPl = (pl: NativeLocalPlaylist): void => {
+  const target = playlistTargetTrack.value;
+  if (!target) return;
+  getAndroidBridge()?.addTrackToLocalPlaylist(pl.id, JSON.stringify(target));
+  refreshLocalCollections();
+  if (accountSubView.value === "localPlaylist" && activeLocalPlaylist.value?.id === pl.id) {
+    const raw = getAndroidBridge()?.getLocalPlaylistTracks(pl.id);
+    if (raw) {
+      try {
+        accountPlaylistTracks.value = JSON.parse(raw) as MobileQueueItem[];
+      } catch {
+        // 忽略
+      }
+    }
+  }
+  activeDrawer.value = "none";
+  showToast(`已添加到「${pl.name}」`);
+};
+
+const createAndAddLocalPlaylist = (): void => {
+  const name = newPlaylistName.value.trim();
+  if (!name) return;
+  const raw = getAndroidBridge()?.createLocalPlaylist(name);
+  if (!raw) return;
+  try {
+    const created = JSON.parse(raw) as NativeLocalPlaylist;
+    newPlaylistName.value = "";
+    if (playlistTargetTrack.value) {
+      getAndroidBridge()?.addTrackToLocalPlaylist(
+        created.id,
+        JSON.stringify(playlistTargetTrack.value),
+      );
+      activeDrawer.value = "none";
+      showToast(`已创建「${created.name}」并加入歌曲`);
+    } else {
+      showToast(`已创建歌单「${created.name}」`);
+    }
+    refreshLocalCollections();
+  } catch {
+    showToast("创建歌单失败");
+  }
+};
+
+const addTrackToNcmPl = async (pl: NcmUserPlaylist): Promise<void> => {
+  const target = playlistTargetTrack.value;
+  if (!target || target.source !== "ncm" || !target.songId) {
+    showToast("仅支持将 NCM 曲目添加到 NCM 歌单");
+    return;
+  }
+  const ok = await updateNcmPlaylistTrack(pl.id, target.songId, "add").catch(() => false);
+  if (ok) {
+    activeDrawer.value = "none";
+    showToast(`已添加到 NCM 歌单「${pl.name}」`);
+  } else {
+    showToast("添加到 NCM 歌单失败");
+  }
+};
+
+const openLocalFavorites = (): void => {
+  refreshLocalCollections();
+  activeLocalPlaylist.value = null;
+  accountSubView.value = "localFavorites";
+  accountPlaylist.value = {
+    id: "local_favorites",
+    name: "本地收藏",
+    subtitle: "保存在本机 SQLite 的红心歌曲",
+    coverUrl: localFavoritesList.value[0]?.coverUrl || "",
+  };
+  accountPlaylistTracks.value = localFavoritesList.value;
+};
+
+const openLocalPlaylistView = (pl: NativeLocalPlaylist): void => {
+  activeLocalPlaylist.value = pl;
+  accountSubView.value = "localPlaylist";
+  accountPlaylist.value = {
+    id: pl.id,
+    name: pl.name,
+    subtitle: "本地自建歌单",
+    coverUrl: pl.coverUrl,
+  };
+  accountPlaylistTracks.value = [];
+  const raw = getAndroidBridge()?.getLocalPlaylistTracks(pl.id);
+  if (raw) {
+    try {
+      accountPlaylistTracks.value = JSON.parse(raw) as MobileQueueItem[];
+    } catch {
+      // 忽略
+    }
+  }
+};
+
+const removeTrackFromCurrentLocalList = (item: MobileQueueItem): void => {
+  const key = stableTrackKey(item);
+  if (accountSubView.value === "localFavorites") {
+    getAndroidBridge()?.toggleLocalFavorite(JSON.stringify(item));
+    refreshLocalCollections();
+    accountPlaylistTracks.value = localFavoritesList.value;
+    showToast("已移出本地收藏");
+  } else if (accountSubView.value === "localPlaylist" && activeLocalPlaylist.value) {
+    getAndroidBridge()?.removeTrackFromLocalPlaylist(activeLocalPlaylist.value.id, key);
+    const raw = getAndroidBridge()?.getLocalPlaylistTracks(activeLocalPlaylist.value.id);
+    if (raw) {
+      try {
+        accountPlaylistTracks.value = JSON.parse(raw) as MobileQueueItem[];
+      } catch {
+        // 忽略
+      }
+    }
+    refreshLocalCollections();
+    showToast("已从歌单移除");
+  }
+};
+
+const deleteCurrentLocalPlaylist = (): void => {
+  const pl = activeLocalPlaylist.value;
+  if (!pl) return;
+  getAndroidBridge()?.deleteLocalPlaylist(pl.id);
+  activeLocalPlaylist.value = null;
+  accountPlaylist.value = null;
+  accountPlaylistTracks.value = [];
+  accountSubView.value = "none";
+  refreshLocalCollections();
+  showToast(`已删除歌单「${pl.name}」`);
+};
+
+const openStatsView = (tab: "recent" | "top"): void => {
+  statsInitialTab.value = tab;
+  accountPlaylist.value = null;
+  accountSubView.value = "stats";
+  refreshPlayStats();
+};
+
+const openDownloadsView = (): void => {
+  accountPlaylist.value = null;
+  accountSubView.value = "downloads";
+  refreshDownloads();
+};
+
+const enqueueTrackDownload = (item: MobileQueueItem | null | undefined): void => {
+  if (!item) return;
+  if (item.source === "local") {
+    showToast("该曲目已在本地存储");
+    return;
+  }
+  getAndroidBridge()?.enqueueDownload(JSON.stringify(item));
+  showToast("已加入离线下载队列");
+};
+
+const cancelDownloadTask = (taskId: string): void => {
+  getAndroidBridge()?.cancelDownload(taskId);
+};
+
+const deleteDownloadTask = (taskId: string): void => {
+  getAndroidBridge()?.deleteDownload(taskId);
+  showToast("已删除离线文件");
+};
+
+const playDownloadedTrack = (item: MobileQueueItem): void => {
+  playTrackList([item], 0, true);
 };
 
 let lastQualityNoticeKey = "";
@@ -1064,7 +1537,7 @@ const applyPlaybackState = (snap: NativePlaybackState): void => {
   if (!isSeekingUi.value) {
     positionMs.value = enginePosMs;
     const synced = setCurrentTime(enginePosMs, { force: prevPlaying !== (effectiveState === "playing") });
-    amllRef.value?.setCurrentTime(synced, false);
+    syncAmllTime(synced, false);
   }
   const nowPlaying = effectiveState === "playing";
   setPlaying(nowPlaying);
@@ -1283,7 +1756,9 @@ const refreshAppInfo = (): void => {
   }
 };
 
-const handleClearCache = (target: "covers" | "tracks" | "songs" | "webview" | "all"): void => {
+const handleClearCache = (
+  target: "covers" | "tracks" | "songs" | "lyrics" | "webview" | "all",
+): void => {
   const raw = getAndroidBridge()?.clearCache(target);
   if (raw) {
     try {
@@ -1292,7 +1767,7 @@ const handleClearCache = (target: "covers" | "tracks" | "songs" | "webview" | "a
       // 忽略异常
     }
   }
-  if (target === "songs" || target === "all") {
+  if (target === "songs" || target === "lyrics" || target === "all") {
     refreshCacheStats();
   }
   const label =
@@ -1302,9 +1777,11 @@ const handleClearCache = (target: "covers" | "tracks" | "songs" | "webview" | "a
         ? "临时音频缓存"
         : target === "songs"
           ? "在线歌曲缓存"
-          : target === "webview"
-            ? "WebView 缓存"
-            : "全部缓存";
+          : target === "lyrics"
+            ? "歌词离线缓存"
+            : target === "webview"
+              ? "WebView 缓存"
+              : "全部缓存";
   showToast(`已清理${label}（剩余 ${formatBytes(cacheStats.value.totalBytes)}）`);
 };
 
@@ -1482,18 +1959,19 @@ const handleSeekEnd = (): void => {
   setSeeking(false);
   setCurrentTime(targetMs, { force: true });
   amllRef.value?.lyricPlayer?.resetScroll();
-  amllRef.value?.setCurrentTime(targetMs, true);
+  syncAmllTime(targetMs, true);
   getAndroidBridge()?.seek(targetMs);
 };
 
 const handleLyricSeek = (timeMs: number): void => {
   clearLyricReturnTimer();
   showReturnToCurrent.value = false;
-  positionMs.value = timeMs;
-  setCurrentTime(timeMs, { force: true });
+  const engineTargetMs = Math.max(0, timeMs - lyricOffsetMs.value);
+  positionMs.value = engineTargetMs;
+  setCurrentTime(engineTargetMs, { force: true });
   amllRef.value?.lyricPlayer?.resetScroll();
-  amllRef.value?.setCurrentTime(timeMs, true);
-  getAndroidBridge()?.seek(timeMs);
+  syncAmllTime(engineTargetMs, true);
+  getAndroidBridge()?.seek(engineTargetMs);
 };
 
 // 发现页与搜索
@@ -1549,8 +2027,13 @@ const browseCategory = (keyword: string): void => {
 
 watch(activeTab, (tab) => {
   if (tab === "discover") void loadPlaylists();
-  if (tab === "account" && ncmLoggedIn.value && !ncmProfile.value && !loadingAccount.value) {
-    void loadNcmAccountData();
+  if (tab === "account") {
+    refreshLocalCollections();
+    refreshPlayStats();
+    refreshDownloads();
+    if (ncmLoggedIn.value && !ncmProfile.value && !loadingAccount.value) {
+      void loadNcmAccountData();
+    }
   }
 });
 
@@ -1720,6 +2203,12 @@ const handleBackPressed = (): boolean => {
       showSettingsPage.value = false;
       return true;
     }
+    if (accountSubView.value !== "none") {
+      accountSubView.value = "none";
+      accountPlaylist.value = null;
+      activeLocalPlaylist.value = null;
+      return true;
+    }
     if (accountPlaylist.value) {
       accountPlaylist.value = null;
       return true;
@@ -1809,7 +2298,28 @@ onMounted(() => {
       ncmLoggedIn.value = false;
       ncmProfile.value = null;
       ncmPlaylists.value = [];
+      ncmLikeIds.value = new Set();
     }
+  };
+  window.__SPLAYER_LIKE_TOGGLED__ = (item: MobileQueueItem, liked: boolean) => {
+    refreshLocalCollections();
+    if (accountSubView.value === "localFavorites") {
+      accountPlaylistTracks.value = localFavoritesList.value;
+    }
+    if (item.source === "ncm" && ncmLoggedIn.value && item.songId) {
+      void setNcmLike(item.songId, liked).then((ok) => {
+        if (ok) {
+          const next = new Set(ncmLikeIds.value);
+          if (liked) next.add(item.songId!);
+          else next.delete(item.songId!);
+          ncmLikeIds.value = next;
+        }
+      });
+    }
+    showToast(liked ? "已喜欢" : "已取消喜欢");
+  };
+  window.__SPLAYER_DOWNLOADS__ = (list: NativeDownloadItem[]) => {
+    downloads.value = Array.isArray(list) ? list : [];
   };
 
   const rawInit = getAndroidBridge()?.getInitialState();
@@ -1877,6 +2387,9 @@ onMounted(() => {
     }
   }
   refreshCacheStats();
+  refreshLocalCollections();
+  refreshDownloads();
+  refreshPlayStats();
 
   if (hasAudioPermission.value && libraryTracks.value.length === 0) {
     scanning.value = true;
@@ -1900,6 +2413,8 @@ onUnmounted(() => {
   delete window.__SPLAYER_STATE__;
   delete window.__SPLAYER_NATIVE_SETTINGS__;
   delete window.__SPLAYER_NCM_AUTH__;
+  delete window.__SPLAYER_LIKE_TOGGLED__;
+  delete window.__SPLAYER_DOWNLOADS__;
 });
 </script>
 
@@ -2432,7 +2947,30 @@ onUnmounted(() => {
           />
         </template>
 
-        <!-- 二级页面：我的歌单 / 每日推荐详情 -->
+        <!-- 二级页面：听歌统计与历史 -->
+        <template v-else-if="accountSubView === 'stats'">
+          <MobileStatsView
+            :data="playStatsData"
+            :initial-tab="statsInitialTab"
+            @back="accountSubView = 'none'"
+            @refresh="refreshPlayStats"
+            @play="(list, idx) => playTrackList(list, idx, true)"
+          />
+        </template>
+
+        <!-- 二级页面：离线下载管理 -->
+        <template v-else-if="accountSubView === 'downloads'">
+          <MobileDownloadsView
+            :items="downloads"
+            @back="accountSubView = 'none'"
+            @play="playDownloadedTrack"
+            @retry="enqueueTrackDownload"
+            @cancel="cancelDownloadTask"
+            @delete="deleteDownloadTask"
+          />
+        </template>
+
+        <!-- 二级页面：我的歌单 / 每日推荐 / 本地收藏 / 本地歌单详情 -->
         <template v-else-if="accountPlaylist">
           <div class="am-playlist-backdrop">
             <img v-if="accountPlaylist.coverUrl" :src="accountPlaylist.coverUrl" alt="" />
@@ -2440,18 +2978,43 @@ onUnmounted(() => {
           </div>
 
           <div class="am-nav-bar relative">
-            <button class="am-nav-back" @click="accountPlaylist = null">
+            <button
+              class="am-nav-back"
+              @click="
+                accountPlaylist = null;
+                accountSubView = 'none';
+                activeLocalPlaylist = null;
+              "
+            >
               <MobileIcon name="back" :size="20" />
               <span>我的</span>
+            </button>
+            <button
+              v-if="accountSubView === 'localPlaylist'"
+              class="am-nav-text-action"
+              @click="deleteCurrentLocalPlaylist"
+            >
+              删除歌单
             </button>
           </div>
 
           <div class="am-hero relative">
             <div class="am-hero-art-wrap">
-              <img v-if="accountPlaylist.coverUrl && !accountPlaylist.isDaily" :src="accountPlaylist.coverUrl" alt="" class="am-hero-art" />
-              <div v-else class="am-hero-art daily-hero-tile">
+              <img
+                v-if="accountPlaylist.coverUrl && !accountPlaylist.isDaily"
+                :src="accountPlaylist.coverUrl"
+                alt=""
+                class="am-hero-art"
+              />
+              <div v-else-if="accountPlaylist.isDaily" class="am-hero-art daily-hero-tile">
                 <span class="daily-day">{{ new Date().getDate() }}</span>
                 <span class="daily-cap">每日推荐</span>
+              </div>
+              <div v-else class="am-hero-art placeholder">
+                <MobileIcon
+                  :name="accountSubView === 'localFavorites' ? 'heart' : 'music'"
+                  :size="56"
+                />
               </div>
             </div>
             <h2 class="am-hero-title">{{ accountPlaylist.name }}</h2>
@@ -2472,6 +3035,9 @@ onUnmounted(() => {
           </div>
 
           <div v-if="loadingAccountTracks" class="am-status-note relative">正在加载曲目…</div>
+          <div v-else-if="accountPlaylistTracks.length === 0" class="am-status-note relative">
+            暂无歌曲
+          </div>
           <div v-else class="am-list relative">
             <div
               v-for="(item, idx) in accountPlaylistTracks"
@@ -2488,6 +3054,14 @@ onUnmounted(() => {
                 <div class="am-track-title">{{ item.title }}</div>
                 <div class="am-track-sub">{{ item.artist }}</div>
               </div>
+              <button
+                v-if="accountSubView === 'localFavorites' || accountSubView === 'localPlaylist'"
+                class="am-row-action"
+                title="移除"
+                @click.stop="removeTrackFromCurrentLocalList(item)"
+              >
+                <MobileIcon name="trash" :size="16" />
+              </button>
               <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
                 <MobileIcon name="plus" :size="17" />
               </button>
@@ -2495,7 +3069,7 @@ onUnmounted(() => {
           </div>
         </template>
 
-        <!-- 一级首页：我的账号 -->
+        <!-- 一级首页：我的账号与本机数据 -->
         <template v-else>
           <header class="am-top-bar">
             <div class="am-top-spacer" />
@@ -2524,8 +3098,82 @@ onUnmounted(() => {
           </header>
           <h1 class="am-large-title">我的</h1>
 
+          <!-- 本机快捷入口（无论是否登录 NCM 均可用） -->
+          <div class="am-quick-grid">
+            <button class="am-quick-tile" @click="openStatsView('recent')">
+              <MobileIcon name="history" :size="20" class="am-quick-ico red" />
+              <div class="am-quick-text">
+                <div class="am-quick-title">最近播放</div>
+                <div class="am-quick-sub">{{ playStatsData.recent.length }} 首</div>
+              </div>
+            </button>
+            <button class="am-quick-tile" @click="openStatsView('top')">
+              <MobileIcon name="chart" :size="20" class="am-quick-ico purple" />
+              <div class="am-quick-text">
+                <div class="am-quick-title">听歌统计</div>
+                <div class="am-quick-sub">{{ playStatsData.summary.totalPlayCount }} 次</div>
+              </div>
+            </button>
+            <button class="am-quick-tile" @click="openDownloadsView">
+              <MobileIcon name="download" :size="20" class="am-quick-ico blue" />
+              <div class="am-quick-text">
+                <div class="am-quick-title">离线下载</div>
+                <div class="am-quick-sub">
+                  {{
+                    activeDownloadCount > 0
+                      ? `${activeDownloadCount} 首下载中`
+                      : `${doneDownloadCount} 首已下载`
+                  }}
+                </div>
+              </div>
+            </button>
+            <button class="am-quick-tile" @click="openLocalFavorites">
+              <MobileIcon name="heart" :size="20" class="am-quick-ico pink" />
+              <div class="am-quick-text">
+                <div class="am-quick-title">本地收藏</div>
+                <div class="am-quick-sub">{{ localFavoritesList.length }} 首</div>
+              </div>
+            </button>
+          </div>
+
+          <!-- 本地自建歌单 -->
+          <div class="am-section-head row">
+            <h2 class="am-section-title">本地歌单</h2>
+            <button
+              class="am-text-red-btn"
+              @click="
+                playlistTargetTrack = null;
+                newPlaylistName = '';
+                activeDrawer = 'addToPlaylist';
+              "
+            >
+              + 新建
+            </button>
+          </div>
+          <div v-if="localPlaylists.length === 0" class="am-inline-empty">
+            暂无本地歌单，点击右上角「+ 新建」或播放时收藏
+          </div>
+          <div v-else class="am-list">
+            <div
+              v-for="pl in localPlaylists"
+              :key="pl.id"
+              class="am-track-row"
+              @click="openLocalPlaylistView(pl)"
+            >
+              <div class="am-row-art">
+                <img v-if="pl.coverUrl" :src="pl.coverUrl" loading="lazy" alt="" />
+                <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
+              </div>
+              <div class="am-track-body">
+                <div class="am-track-title">{{ pl.name }}</div>
+                <div class="am-track-sub">{{ pl.trackCount }} 首歌曲 · 本地</div>
+              </div>
+              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            </div>
+          </div>
+
           <!-- 未登录态 -->
-          <div v-if="!ncmLoggedIn" class="am-onboard">
+          <div v-if="!ncmLoggedIn" class="am-onboard compact">
             <div class="am-ncm-badge">NCM</div>
             <h2 class="am-onboard-title">登录你的 NCM 账号</h2>
             <p class="am-onboard-desc">同步我喜欢的音乐、每日推荐与个人歌单，并自动使用高音质播放直链</p>
@@ -2732,6 +3380,14 @@ onUnmounted(() => {
                   <div class="am-np-compact-artist">{{ artist }}</div>
                 </div>
               </div>
+              <button
+                class="am-np-circle-btn"
+                :class="{ liked: isCurrentLiked }"
+                :title="isCurrentLiked ? '取消喜欢' : '喜欢'"
+                @click="toggleLikeTrack(currentQueueItem)"
+              >
+                <MobileIcon :name="isCurrentLiked ? 'heart' : 'heart-outline'" :size="18" />
+              </button>
               <button class="am-np-circle-btn" title="更多" @click="activeDrawer = 'more'">
                 <MobileIcon name="more" :size="18" />
               </button>
@@ -2758,6 +3414,14 @@ onUnmounted(() => {
                   <div class="am-np-title">{{ loadingTrack ? "正在加载…" : title }}</div>
                   <div class="am-np-artist">{{ artist }}</div>
                 </div>
+                <button
+                  class="am-np-circle-btn"
+                  :class="{ liked: isCurrentLiked }"
+                  :title="isCurrentLiked ? '取消喜欢' : '喜欢'"
+                  @click="toggleLikeTrack(currentQueueItem)"
+                >
+                  <MobileIcon :name="isCurrentLiked ? 'heart' : 'heart-outline'" :size="18" />
+                </button>
                 <button class="am-np-circle-btn" title="更多" @click="activeDrawer = 'more'">
                   <MobileIcon name="more" :size="18" />
                 </button>
@@ -2776,9 +3440,9 @@ onUnmounted(() => {
               @wheel.passive="onLyricWheel"
             >
               <AMLLLyrics
-                v-if="lyricLines.length > 0"
+                v-if="displayLyricLines.length > 0"
                 ref="amllRef"
-                :lyric-lines="lyricLines"
+                :lyric-lines="displayLyricLines"
                 :playing="isPlaying"
                 :align-position="mobilePrefs.alignPosition"
                 :word-fade-width="mobilePrefs.wordFadeWidth"
@@ -2789,7 +3453,7 @@ onUnmounted(() => {
                 :show-ruby="mobilePrefs.showRuby"
                 :show-romanization="showRomanization"
                 :show-word-romanization="showRomanization"
-                :initial-time="positionMs"
+                :initial-time="Math.max(0, positionMs + lyricOffsetMs)"
                 @ready="syncAmllBlurParams"
                 @seek="handleLyricSeek"
               />
@@ -2992,6 +3656,39 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="am-inset-group compact">
+          <button
+            v-if="currentQueueItem"
+            class="am-table-row btn"
+            @click="toggleLikeTrack(currentQueueItem); activeDrawer = 'none'"
+          >
+            <span class="am-table-label" :class="{ red: isCurrentLiked }">
+              {{ isCurrentLiked ? "已喜欢" : "喜欢这首歌" }}
+            </span>
+            <MobileIcon
+              :name="isCurrentLiked ? 'heart' : 'heart-outline'"
+              :size="18"
+              class="am-chevron"
+              :class="{ red: isCurrentLiked }"
+            />
+          </button>
+          <button
+            v-if="currentQueueItem"
+            class="am-table-row btn"
+            @click="openAddToPlaylist(currentQueueItem)"
+          >
+            <span class="am-table-label">收藏到歌单</span>
+            <MobileIcon name="folder-plus" :size="17" class="am-chevron" />
+          </button>
+          <button
+            v-if="currentQueueItem && currentQueueItem.source !== 'local'"
+            class="am-table-row btn"
+            @click="enqueueTrackDownload(currentQueueItem); activeDrawer = 'none'"
+          >
+            <span class="am-table-label">
+              {{ isTrackDownloaded(currentQueueItem) ? "已下载到本地" : "下载到本地" }}
+            </span>
+            <MobileIcon name="download" :size="17" class="am-chevron" />
+          </button>
           <button class="am-table-row btn" @click="activeDrawer = 'quality'">
             <span class="am-table-label">NCM 播放音质</span>
             <span class="am-row-right-val">
@@ -3020,6 +3717,80 @@ onUnmounted(() => {
             <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
           </button>
         </div>
+      </section>
+
+      <!-- 收藏到歌单 / 新建本地歌单抽屉 -->
+      <section
+        v-else-if="activeDrawer === 'addToPlaylist'"
+        key="addToPlaylist"
+        class="am-sheet scrollable"
+        :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
+      >
+        <div class="am-sheet-handle" />
+        <div class="am-sheet-head">
+          <div>
+            <h3 class="am-sheet-title">
+              {{ playlistTargetTrack ? "收藏到歌单" : "新建本地歌单" }}
+            </h3>
+            <p v-if="playlistTargetTrack" class="am-sheet-sub">
+              {{ playlistTargetTrack.title }} · {{ playlistTargetTrack.artist }}
+            </p>
+          </div>
+        </div>
+
+        <div class="am-url-row spaced">
+          <input
+            v-model="newPlaylistName"
+            type="text"
+            class="am-url-input"
+            placeholder="输入新歌单名称…"
+            @keyup.enter="createAndAddLocalPlaylist"
+          />
+          <button class="am-solid-btn sm" @click="createAndAddLocalPlaylist">
+            {{ playlistTargetTrack ? "创建并加入" : "创建" }}
+          </button>
+        </div>
+
+        <template v-if="playlistTargetTrack">
+          <div class="am-group-label tight">本地歌单</div>
+          <div v-if="localPlaylists.length === 0" class="am-inline-empty">
+            还没有本地歌单，可在上方直接新建
+          </div>
+          <div v-else class="am-inset-group compact">
+            <button
+              v-for="(pl, idx) in localPlaylists"
+              :key="pl.id"
+              class="am-table-row btn"
+              :class="{ last: idx === localPlaylists.length - 1 }"
+              @click="addTrackToLocalPl(pl)"
+            >
+              <span class="am-table-label">{{ pl.name }}</span>
+              <span class="am-row-right-val">{{ pl.trackCount }} 首</span>
+            </button>
+          </div>
+
+          <template
+            v-if="
+              playlistTargetTrack.source === 'ncm' &&
+              ncmLoggedIn &&
+              createdPlaylists.length > 0
+            "
+          >
+            <div class="am-group-label tight">NCM 自建歌单</div>
+            <div class="am-inset-group compact">
+              <button
+                v-for="(pl, idx) in createdPlaylists"
+                :key="pl.id"
+                class="am-table-row btn"
+                :class="{ last: idx === createdPlaylists.length - 1 }"
+                @click="addTrackToNcmPl(pl)"
+              >
+                <span class="am-table-label">{{ pl.name }}</span>
+                <span class="am-row-right-val">{{ pl.trackCount }} 首</span>
+              </button>
+            </div>
+          </template>
+        </template>
       </section>
 
       <!-- 歌词候选匹配与回滚抽屉 -->
@@ -3054,6 +3825,20 @@ onUnmounted(() => {
         >
           <span>恢复原歌词</span>
         </button>
+      </div>
+
+      <!-- 歌词时间轴偏移微调 -->
+      <div class="am-offset-row">
+        <span class="am-offset-label">时间轴微调</span>
+        <div class="am-offset-btns">
+          <button class="am-offset-btn" @click="adjustLyricOffset(-500)">-0.5s</button>
+          <button class="am-offset-btn" @click="adjustLyricOffset(-100)">-0.1s</button>
+          <button class="am-offset-val" title="点击归零" @click="resetLyricOffset">
+            {{ lyricOffsetMs > 0 ? "+" : "" }}{{ (lyricOffsetMs / 1000).toFixed(1) }}s
+          </button>
+          <button class="am-offset-btn" @click="adjustLyricOffset(100)">+0.1s</button>
+          <button class="am-offset-btn" @click="adjustLyricOffset(500)">+0.5s</button>
+        </div>
       </div>
 
       <!-- 候选搜索框 -->
@@ -5709,5 +6494,146 @@ button {
   animation-duration: 0.01ms !important;
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
+}
+
+/* 红心按钮高亮 */
+.am-np-circle-btn.liked {
+  color: var(--am-red);
+}
+
+/* 我的页：本机 2x2 快捷入口 */
+.am-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.am-quick-tile {
+  border: none;
+  border-radius: 14px;
+  background: var(--am-surface);
+  padding: 13px 14px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  text-align: left;
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+
+.am-quick-tile:active {
+  transform: scale(0.97);
+  background: var(--am-surface-2);
+}
+
+.am-quick-ico {
+  flex-shrink: 0;
+}
+
+.am-quick-ico.red {
+  color: #fa2d48;
+}
+
+.am-quick-ico.purple {
+  color: #bf5af2;
+}
+
+.am-quick-ico.blue {
+  color: #0a84ff;
+}
+
+.am-quick-ico.pink {
+  color: #ff375f;
+}
+
+.am-quick-text {
+  min-width: 0;
+}
+
+.am-quick-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--am-label);
+}
+
+.am-quick-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--am-label-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.am-section-head.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.am-inline-empty {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 13px;
+  color: var(--am-label-2);
+  margin-bottom: 14px;
+}
+
+.am-onboard.compact {
+  margin-top: 24px;
+  padding: 24px 18px;
+}
+
+.am-group-label.tight {
+  margin: 12px 0 6px 6px;
+}
+
+/* 歌词时间轴微调行 */
+.am-offset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--am-surface-2);
+  margin-bottom: 12px;
+}
+
+.am-offset-label {
+  font-size: 13px;
+  color: var(--am-label-2);
+  white-space: nowrap;
+}
+
+.am-offset-btns {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.am-offset-btn,
+.am-offset-val {
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 7px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.am-offset-btn {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.am-offset-btn:active {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.am-offset-val {
+  min-width: 50px;
+  background: rgba(250, 45, 72, 0.16);
+  color: #ff8e9e;
+  font-weight: 600;
 }
 </style>

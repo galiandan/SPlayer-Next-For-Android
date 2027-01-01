@@ -27,6 +27,7 @@ export interface MobilePrefs {
   enableLyricBlur: boolean;
   lyricBlurMaxPx: number;
   lyricBlurCurve: number;
+  cjkTransform: "none" | "s2t" | "t2s";
   hidePassedLines: boolean;
   bgAlwaysBelow: boolean;
   useAMSpring: boolean;
@@ -61,6 +62,7 @@ export const createDefaultMobilePrefs = (): MobilePrefs => ({
   enableLyricBlur: false,
   lyricBlurMaxPx: 2.0,
   lyricBlurCurve: 1.2,
+  cjkTransform: "none",
   hidePassedLines: false,
   bgAlwaysBelow: false,
   useAMSpring: true,

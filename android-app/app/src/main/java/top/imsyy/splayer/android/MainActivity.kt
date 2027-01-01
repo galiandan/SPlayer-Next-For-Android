@@ -85,6 +85,12 @@ class MainActivity : AppCompatActivity() {
                 val fft = if (snap.isPlaying && svc.isFftEnabled()) svc.getFft() else null
                 evalJs("window.__SPLAYER_STATE__ && window.__SPLAYER_STATE__(${snap.toWebJson(fft)});")
             }
+            svc.onLikeToggled = { item, liked ->
+                evalJs("window.__SPLAYER_LIKE_TOGGLED__ && window.__SPLAYER_LIKE_TOGGLED__(${item.toJson()}, $liked);")
+            }
+            svc.onDownloadsChanged = { list ->
+                evalJs("window.__SPLAYER_DOWNLOADS__ && window.__SPLAYER_DOWNLOADS__($list);")
+            }
             svc.onError = { message -> pushError(message) }
             pushCurrentTrackAndState()
             if (isUiVisible) {
@@ -96,6 +102,8 @@ class MainActivity : AppCompatActivity() {
             playbackService?.onTrackChanged = null
             playbackService?.onQueueChanged = null
             playbackService?.onStateChanged = null
+            playbackService?.onLikeToggled = null
+            playbackService?.onDownloadsChanged = null
             playbackService?.onError = null
             serviceBound = false
             playbackService = null
@@ -284,6 +292,8 @@ class MainActivity : AppCompatActivity() {
         playbackService?.onTrackChanged = null
         playbackService?.onQueueChanged = null
         playbackService?.onStateChanged = null
+        playbackService?.onLikeToggled = null
+        playbackService?.onDownloadsChanged = null
         playbackService?.onError = null
         if (serviceBound) {
             unbindService(connection)
@@ -1057,6 +1067,114 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getPlayStats(limit: Int): String {
+            return playbackService?.songCache?.getPlayStatsPageJson(limit)?.toString()
+                ?: JSONObject().apply {
+                    put("summary", JSONObject())
+                    put("recent", JSONArray())
+                    put("topTracks", JSONArray())
+                }.toString()
+        }
+
+        @JavascriptInterface
+        fun getLyricCache(trackKey: String): String {
+            return playbackService?.songCache?.getLyricCache(trackKey)?.toString() ?: ""
+        }
+
+        @JavascriptInterface
+        fun saveLyricCache(
+            trackKey: String,
+            format: String,
+            label: String,
+            content: String,
+            trans: String,
+            roma: String,
+        ) {
+            playbackService?.songCache?.saveLyricCache(trackKey, format, label, content, trans, roma)
+        }
+
+        @JavascriptInterface
+        fun isLocalFavorite(trackKey: String): Boolean {
+            return playbackService?.songCache?.isLocalFavorite(trackKey) ?: false
+        }
+
+        @JavascriptInterface
+        fun toggleLocalFavorite(itemJson: String): Boolean {
+            val svc = playbackService ?: return false
+            return try {
+                val item = QueueItem.fromJson(JSONObject(itemJson))
+                val liked = svc.songCache.toggleLocalFavorite(item)
+                svc.refreshNotification()
+                liked
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun getLocalFavorites(): String {
+            return playbackService?.songCache?.getLocalFavoritesJson()?.toString() ?: "[]"
+        }
+
+        @JavascriptInterface
+        fun createLocalPlaylist(name: String): String {
+            return playbackService?.songCache?.createLocalPlaylist(name)?.toString() ?: "{}"
+        }
+
+        @JavascriptInterface
+        fun deleteLocalPlaylist(playlistId: String) {
+            playbackService?.songCache?.deleteLocalPlaylist(playlistId)
+        }
+
+        @JavascriptInterface
+        fun getLocalPlaylists(): String {
+            return playbackService?.songCache?.getLocalPlaylistsJson()?.toString() ?: "[]"
+        }
+
+        @JavascriptInterface
+        fun addTrackToLocalPlaylist(playlistId: String, itemJson: String) {
+            try {
+                val item = QueueItem.fromJson(JSONObject(itemJson))
+                playbackService?.songCache?.addTrackToLocalPlaylist(playlistId, item)
+            } catch (_: Exception) {
+            }
+        }
+
+        @JavascriptInterface
+        fun removeTrackFromLocalPlaylist(playlistId: String, trackKey: String) {
+            playbackService?.songCache?.removeTrackFromLocalPlaylist(playlistId, trackKey)
+        }
+
+        @JavascriptInterface
+        fun getLocalPlaylistTracks(playlistId: String): String {
+            return playbackService?.songCache?.getLocalPlaylistTracksJson(playlistId)?.toString() ?: "[]"
+        }
+
+        @JavascriptInterface
+        fun enqueueDownload(itemJson: String) {
+            try {
+                val item = QueueItem.fromJson(JSONObject(itemJson))
+                playbackService?.downloadManager?.enqueue(item)
+            } catch (_: Exception) {
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelDownload(taskId: String) {
+            playbackService?.downloadManager?.cancel(taskId)
+        }
+
+        @JavascriptInterface
+        fun deleteDownload(taskId: String) {
+            playbackService?.downloadManager?.delete(taskId)
+        }
+
+        @JavascriptInterface
+        fun getDownloads(): String {
+            return playbackService?.downloadManager?.getAllJson()?.toString() ?: "[]"
+        }
+
+        @JavascriptInterface
         fun getCacheStats(): String = buildCacheStatsJson().toString()
 
         @JavascriptInterface
@@ -1079,12 +1197,14 @@ class MainActivity : AppCompatActivity() {
                     clearDirContents(File(cacheDir, "tracks"))
                 }
                 "songs" -> playbackService?.songCache?.clearAll()
+                "lyrics" -> playbackService?.songCache?.clearLyricCache()
                 "webview" -> clearWebViewSync()
                 "all" -> {
                     lastTempTrack = null
                     clearDirContents(File(cacheDir, "covers"))
                     clearDirContents(File(cacheDir, "tracks"))
                     playbackService?.songCache?.clearAll()
+                    playbackService?.songCache?.clearLyricCache()
                     clearWebViewSync()
                 }
             }

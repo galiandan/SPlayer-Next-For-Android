@@ -32,7 +32,12 @@ export type MobileIconName =
   | "sliders"
   | "cloud"
   | "database"
-  | "info";
+  | "info"
+  | "heart-outline"
+  | "download"
+  | "chart"
+  | "history"
+  | "folder-plus";
 
 withDefaults(
   defineProps<{
@@ -337,6 +342,40 @@ withDefaults(
       <circle cx="12" cy="12" r="8.8" stroke="currentColor" stroke-width="1.8" />
       <path d="M12 11V16.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
       <circle cx="12" cy="7.9" r="1.2" fill="currentColor" />
+    </template>
+    <template v-else-if="name === 'heart-outline'">
+      <path
+        d="M12 19.6C12 19.6 4.4 14.7 4.4 9.2C4.4 6.7 6.3 4.9 8.7 4.9C10.2 4.9 11.4 5.7 12 6.9C12.6 5.7 13.8 4.9 15.3 4.9C17.7 4.9 19.6 6.7 19.6 9.2C19.6 14.7 12 19.6 12 19.6Z"
+        stroke="currentColor"
+        stroke-width="1.85"
+        stroke-linejoin="round"
+      />
+    </template>
+    <template v-else-if="name === 'download'">
+      <path d="M12 4.5V14.5M8 10.8L12 14.8L16 10.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M5 18.5H19" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+    </template>
+    <template v-else-if="name === 'chart'">
+      <path d="M6 19V12M12 19V5.5M18 19V9" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+    </template>
+    <template v-else-if="name === 'history'">
+      <path
+        d="M5 12A7 7 0 1 1 7.2 17.1M5 12V7.8M5 12H9"
+        stroke="currentColor"
+        stroke-width="1.85"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+      <path d="M12 8.2V12.2L14.8 14" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" />
+    </template>
+    <template v-else-if="name === 'folder-plus'">
+      <path
+        d="M3.5 7.5C3.5 6.4 4.4 5.5 5.5 5.5H9.4L11.2 7.5H18.5C19.6 7.5 20.5 8.4 20.5 9.5V17.5C20.5 18.6 19.6 19.5 18.5 19.5H5.5C4.4 19.5 3.5 18.6 3.5 17.5V7.5Z"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linejoin="round"
+      />
+      <path d="M12 11V16M9.5 13.5H14.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
     </template>
   </svg>
 </template>

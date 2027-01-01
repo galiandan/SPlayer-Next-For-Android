@@ -577,3 +577,43 @@ export const fetchNcmDailySongs = async (): Promise<MobileQueueItem[]> => {
   return (data?.data?.dailySongs ?? []).map(mapNcmSong);
 };
 
+/** 获取 NCM 用户喜欢的歌曲 ID 集合（需登录） */
+export const fetchNcmLikeIds = async (uid: number): Promise<Set<string>> => {
+  if (!uid) return new Set();
+  const res = await nativeHttp(`https://music.163.com/api/likelist?uid=${uid}`, {
+    headers: { Referer: "https://music.163.com/" },
+  });
+  const data = safeJson<{ code?: number; ids?: Array<number | string> }>(res.body);
+  return new Set((data?.ids ?? []).map((id) => String(id)));
+};
+
+/** 设置 NCM 歌曲红心喜欢 / 取消喜欢（需登录） */
+export const setNcmLike = async (songId: string, like: boolean): Promise<boolean> => {
+  if (!songId) return false;
+  const res = await nativeHttp(
+    `https://music.163.com/api/like?id=${encodeURIComponent(songId)}&like=${like ? "true" : "false"}`,
+    { method: "POST", headers: { Referer: "https://music.163.com/" } },
+  );
+  const data = safeJson<{ code?: number }>(res.body);
+  return data?.code === 200;
+};
+
+/** 向 NCM 自建歌单添加或移除歌曲（需登录） */
+export const updateNcmPlaylistTrack = async (
+  playlistId: string,
+  songId: string,
+  op: "add" | "del",
+): Promise<boolean> => {
+  if (!playlistId || !songId) return false;
+  const url =
+    `https://music.163.com/api/playlist/tracks?op=${op}` +
+    `&pid=${encodeURIComponent(playlistId)}` +
+    `&tracks=${encodeURIComponent(`[${songId}]`)}`;
+  const res = await nativeHttp(url, {
+    method: "POST",
+    headers: { Referer: "https://music.163.com/" },
+  });
+  const data = safeJson<{ code?: number; body?: { code?: number } }>(res.body);
+  return data?.code === 200 || data?.body?.code === 200;
+};
+
