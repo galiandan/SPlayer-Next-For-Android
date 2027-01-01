@@ -48,6 +48,9 @@ object NativeAudioEngine {
     external fun nativeScanDirectories(dirsJson: String, coverCacheDir: String): String?
 }
 
+internal fun JSONObject.optStr(key: String, fallback: String = ""): String =
+    if (isNull(key)) fallback else optString(key, fallback).let { if (it == "null") fallback else it }
+
 data class TrackMetadata(
     val ok: Boolean,
     val title: String = "",
@@ -86,10 +89,10 @@ data class TrackMetadata(
         obj.put("codec", codec)
         obj.put("outputSampleRate", outputSampleRate)
         obj.put("outputChannels", outputChannels)
-        if (!coverFileName.isNullOrBlank()) {
+        if (!coverFileName.isNullOrBlank() && coverFileName != "null") {
             obj.put("coverUrl", "https://splayer.local/covers/$coverFileName")
         }
-        if (!embeddedLyric.isNullOrBlank()) {
+        if (!embeddedLyric.isNullOrBlank() && embeddedLyric != "null") {
             obj.put("embeddedLyric", embeddedLyric)
         }
         if (externalLyrics != null && externalLyrics.length() > 0) {
@@ -107,24 +110,24 @@ data class TrackMetadata(
                 val obj = JSONObject(raw)
                 val ok = obj.optBoolean("ok", false)
                 if (!ok) {
-                    return TrackMetadata(ok = false, error = obj.optString("error", "加载失败"))
+                    return TrackMetadata(ok = false, error = obj.optStr("error", "加载失败"))
                 }
                 TrackMetadata(
                     ok = true,
-                    title = obj.optString("title", "未知曲目"),
-                    artist = obj.optString("artist", "未知歌手"),
-                    album = obj.optString("album", ""),
+                    title = obj.optStr("title", ""),
+                    artist = obj.optStr("artist", ""),
+                    album = obj.optStr("album", ""),
                     duration = obj.optDouble("duration", 0.0),
                     sampleRate = obj.optInt("sampleRate", 0),
                     bitsPerSample = obj.optInt("bitsPerSample", 0),
                     channels = obj.optInt("channels", 0),
                     bitrate = obj.optInt("bitrate", 0),
-                    codec = obj.optString("codec", ""),
-                    coverPath = obj.optString("coverPath").takeIf { it.isNotBlank() },
-                    coverFileName = obj.optString("coverFileName").takeIf { it.isNotBlank() },
+                    codec = obj.optStr("codec", ""),
+                    coverPath = obj.optStr("coverPath").takeIf { it.isNotBlank() },
+                    coverFileName = obj.optStr("coverFileName").takeIf { it.isNotBlank() },
                     outputSampleRate = obj.optInt("outputSampleRate", 0),
                     outputChannels = obj.optInt("outputChannels", 0),
-                    embeddedLyric = obj.optString("embeddedLyric").takeIf { it.isNotBlank() },
+                    embeddedLyric = obj.optStr("embeddedLyric").takeIf { it.isNotBlank() },
                     externalLyrics = obj.optJSONArray("externalLyrics"),
                 )
             } catch (e: Exception) {

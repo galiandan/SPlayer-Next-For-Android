@@ -40,6 +40,7 @@ import top.imsyy.splayer.android.R
 import top.imsyy.splayer.android.audio.NativeAudioEngine
 import top.imsyy.splayer.android.audio.PlayerSnapshot
 import top.imsyy.splayer.android.audio.TrackMetadata
+import top.imsyy.splayer.android.audio.optStr
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -87,21 +88,21 @@ data class QueueItem(
 
     companion object {
         fun fromJson(obj: JSONObject): QueueItem = QueueItem(
-            id = obj.optString("id").ifBlank { obj.optString("path").ifBlank { obj.optString("songId") } },
-            source = obj.optString("source", "local"),
-            title = obj.optString("title", "未知曲目"),
-            artist = obj.optString("artist", ""),
-            album = obj.optString("album", ""),
+            id = obj.optStr("id").ifBlank { obj.optStr("path").ifBlank { obj.optStr("songId") } },
+            source = obj.optStr("source", "local"),
+            title = obj.optStr("title", "未知曲目"),
+            artist = obj.optStr("artist", ""),
+            album = obj.optStr("album", ""),
             duration = obj.optDouble("duration", 0.0),
-            path = obj.optString("path", ""),
-            coverUrl = obj.optString("coverUrl", ""),
-            coverFileName = obj.optString("coverFileName", ""),
-            codec = obj.optString("codec", ""),
+            path = obj.optStr("path", ""),
+            coverUrl = obj.optStr("coverUrl", ""),
+            coverFileName = obj.optStr("coverFileName", ""),
+            codec = obj.optStr("codec", ""),
             sampleRate = obj.optInt("sampleRate", 0),
             bitsPerSample = obj.optInt("bitsPerSample", 0),
-            songId = obj.optString("songId", ""),
-            songMid = obj.optString("songMid", ""),
-            songHash = obj.optString("songHash", ""),
+            songId = obj.optStr("songId", ""),
+            songMid = obj.optStr("songMid", ""),
+            songHash = obj.optStr("songHash", ""),
         )
     }
 }
@@ -458,12 +459,17 @@ class PlaybackService : Service() {
             return
         }
 
-        // 用队列项信息兜底在线流缺失的标签/封面
+        // 用队列项信息兜底在线流缺失或为 null 的标签/封面
+        val cleanTitle = parsed.title.takeIf { it.isNotBlank() && it != "null" && it != "未知曲目" }
+        val cleanArtist = parsed.artist.takeIf { it.isNotBlank() && it != "null" && it != "未知歌手" }
+        val cleanAlbum = parsed.album.takeIf { it.isNotBlank() && it != "null" }
+        val cleanCoverFile = parsed.coverFileName?.takeIf { it.isNotBlank() && it != "null" }
+        val isOnline = item.source.lowercase() in setOf("ncm", "qm", "kg")
         val merged = parsed.copy(
-            title = if (parsed.title.isBlank() || parsed.title == "未知曲目") item.title else parsed.title,
-            artist = if (parsed.artist.isBlank() || parsed.artist == "未知歌手") item.artist else parsed.artist,
-            album = parsed.album.ifBlank { item.album },
-            coverFileName = parsed.coverFileName ?: item.coverFileName.takeIf { it.isNotBlank() },
+            title = if (isOnline && item.title.isNotBlank()) item.title else (cleanTitle ?: item.title.ifBlank { "未知曲目" }),
+            artist = if (isOnline && item.artist.isNotBlank()) item.artist else (cleanArtist ?: item.artist.ifBlank { "未知歌手" }),
+            album = if (isOnline && item.album.isNotBlank()) item.album else (cleanAlbum ?: item.album),
+            coverFileName = if (isOnline) cleanCoverFile else (cleanCoverFile ?: item.coverFileName.takeIf { it.isNotBlank() }),
             duration = if (parsed.duration > 0.0) parsed.duration else item.duration,
         )
         currentMetadata = merged

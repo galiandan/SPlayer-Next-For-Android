@@ -92,7 +92,39 @@ export const fetchNcmPlaylists = async (limit = 18): Promise<OnlinePlaylist[]> =
   }));
 };
 
-/** NCM 歌单详情（免登录） */
+interface RawNcmSong {
+  id: number;
+  name?: string;
+  dt?: number;
+  duration?: number;
+  ar?: Array<{ name?: string }>;
+  artists?: Array<{ name?: string }>;
+  al?: { name?: string; picUrl?: string };
+  album?: { name?: string; picUrl?: string };
+}
+
+/** 统一映射 NCM 单曲字段，兼容新版（ar/al/dt）与旧版（artists/album/duration）响应 */
+const mapNcmSong = (t: RawNcmSong): MobileQueueItem => {
+  const artistList = t.ar ?? t.artists ?? [];
+  const albumObj = t.al ?? t.album;
+  const durationMs = t.dt ?? t.duration ?? 0;
+  return {
+    id: `ncm:${t.id}`,
+    source: "ncm",
+    title: t.name?.trim() || "未知曲目",
+    artist: artistList
+      .map((a) => a.name)
+      .filter(Boolean)
+      .join(" / "),
+    album: albumObj?.name ?? "",
+    duration: durationMs / 1000,
+    path: "",
+    coverUrl: secureUrl(albumObj?.picUrl ? `${albumObj.picUrl}?param=400y400` : ""),
+    songId: String(t.id),
+  };
+};
+
+/** NCM 歌单详情 */
 export const fetchNcmPlaylistTracks = async (playlistId: string): Promise<MobileQueueItem[]> => {
   const res = await nativeHttp(
     `https://music.163.com/api/v6/playlist/detail?id=${encodeURIComponent(playlistId)}&n=100`,
@@ -104,30 +136,11 @@ export const fetchNcmPlaylistTracks = async (playlistId: string): Promise<Mobile
   );
   const data = safeJson<{
     playlist?: {
-      tracks?: Array<{
-        id: number;
-        name: string;
-        dt?: number;
-        ar?: Array<{ name?: string }>;
-        al?: { name?: string; picUrl?: string };
-      }>;
+      tracks?: RawNcmSong[];
     };
   }>(res.body);
 
-  return (data?.playlist?.tracks ?? []).map((t) => ({
-    id: `ncm:${t.id}`,
-    source: "ncm",
-    title: t.name || "未知曲目",
-    artist: (t.ar ?? [])
-      .map((a) => a.name)
-      .filter(Boolean)
-      .join(" / "),
-    album: t.al?.name ?? "",
-    duration: (t.dt ?? 0) / 1000,
-    path: "",
-    coverUrl: secureUrl(t.al?.picUrl ? `${t.al.picUrl}?param=400y400` : ""),
-    songId: String(t.id),
-  }));
+  return (data?.playlist?.tracks ?? []).map(mapNcmSong);
 };
 
 /** NCM 单曲搜索 */
@@ -138,29 +151,10 @@ export const searchNcm = async (keyword: string, limit = 25): Promise<MobileQueu
   });
   const data = safeJson<{
     result?: {
-      songs?: Array<{
-        id: number;
-        name: string;
-        dt?: number;
-        ar?: Array<{ name?: string }>;
-        al?: { name?: string; picUrl?: string };
-      }>;
+      songs?: RawNcmSong[];
     };
   }>(res.body);
-  return (data?.result?.songs ?? []).map((t) => ({
-    id: `ncm:${t.id}`,
-    source: "ncm",
-    title: t.name || "未知曲目",
-    artist: (t.ar ?? [])
-      .map((a) => a.name)
-      .filter(Boolean)
-      .join(" / "),
-    album: t.al?.name ?? "",
-    duration: (t.dt ?? 0) / 1000,
-    path: "",
-    coverUrl: secureUrl(t.al?.picUrl ? `${t.al.picUrl}?param=400y400` : ""),
-    songId: String(t.id),
-  }));
+  return (data?.result?.songs ?? []).map(mapNcmSong);
 };
 
 /** QM 单曲搜索（复用移动端免签名 SearchCgiService 接口） */
@@ -572,28 +566,9 @@ export const fetchNcmDailySongs = async (): Promise<MobileQueueItem[]> => {
   });
   const data = safeJson<{
     data?: {
-      dailySongs?: Array<{
-        id: number;
-        name: string;
-        dt?: number;
-        ar?: Array<{ name?: string }>;
-        al?: { name?: string; picUrl?: string };
-      }>;
+      dailySongs?: RawNcmSong[];
     };
   }>(res.body);
-  return (data?.data?.dailySongs ?? []).map((t) => ({
-    id: `ncm:${t.id}`,
-    source: "ncm",
-    title: t.name || "未知曲目",
-    artist: (t.ar ?? [])
-      .map((a) => a.name)
-      .filter(Boolean)
-      .join(" / "),
-    album: t.al?.name ?? "",
-    duration: (t.dt ?? 0) / 1000,
-    path: "",
-    coverUrl: secureUrl(t.al?.picUrl ? `${t.al.picUrl}?param=400y400` : ""),
-    songId: String(t.id),
-  }));
+  return (data?.data?.dailySongs ?? []).map(mapNcmSong);
 };
 

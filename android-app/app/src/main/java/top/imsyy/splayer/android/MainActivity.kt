@@ -319,10 +319,12 @@ class MainActivity : AppCompatActivity() {
         val json = meta.toWebJson()
         if (item != null) {
             json.put("queueItem", item.toJson())
-            if (json.optString("coverUrl").isBlank() && item.coverUrl.isNotBlank()) {
+            val currentCover = json.optString("coverUrl", "")
+            if ((currentCover.isBlank() || currentCover == "null" || currentCover.endsWith("/null")) && item.coverUrl.isNotBlank()) {
                 json.put("coverUrl", item.coverUrl)
             }
-            if (json.optString("source").isBlank()) {
+            val currentSource = json.optString("source", "")
+            if (currentSource.isBlank() || currentSource == "null") {
                 json.put("source", item.source)
             }
         }
@@ -607,7 +609,8 @@ class MainActivity : AppCompatActivity() {
                     val item = svc.getCurrentItem()
                     if (item != null) {
                         trackJson.put("queueItem", item.toJson())
-                        if (trackJson.optString("coverUrl").isBlank() && item.coverUrl.isNotBlank()) {
+                        val currentCover = trackJson.optString("coverUrl", "")
+                        if ((currentCover.isBlank() || currentCover == "null" || currentCover.endsWith("/null")) && item.coverUrl.isNotBlank()) {
                             trackJson.put("coverUrl", item.coverUrl)
                         }
                     }
