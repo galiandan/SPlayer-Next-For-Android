@@ -273,6 +273,8 @@ class PlaybackService : Service() {
         return PlayerSnapshot.fromJson(NativeAudioEngine.nativeGetStatus(handle))
     }
 
+    fun getCurrentMetadata(): TrackMetadata? = currentMetadata
+
     fun getFft(): FloatArray? {
         val handle = engineHandle.get()
         if (handle == 0L) return null

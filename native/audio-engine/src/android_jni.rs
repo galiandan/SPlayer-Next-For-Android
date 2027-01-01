@@ -300,21 +300,46 @@ fn load_source_blocking(
     };
 
     match returned_meta {
-        Some(meta) => Ok(json!({
-            "ok": true,
-            "title": meta.title,
-            "artist": meta.artist,
-            "album": meta.album,
-            "duration": meta.duration_secs,
-            "sampleRate": meta.original_sample_rate,
-            "bitsPerSample": meta.bits_per_sample,
-            "channels": meta.channels,
-            "bitrate": meta.bit_rate,
-            "codec": meta.codec,
-            "coverPath": meta.cover,
-            "outputSampleRate": output_rate,
-            "outputChannels": output_channels,
-        })),
+        Some(meta) => {
+            let external_lyrics: Vec<serde_json::Value> = meta
+                .external_lyrics
+                .iter()
+                .filter_map(|item| {
+                    let content = std::fs::read_to_string(&item.path).ok()?;
+                    if content.len() > 512 * 1024 {
+                        return None;
+                    }
+                    Some(json!({
+                        "format": item.format,
+                        "path": item.path,
+                        "content": content,
+                    }))
+                })
+                .collect();
+            let cover_file_name = meta
+                .cover
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|n| n.to_str());
+            Ok(json!({
+                "ok": true,
+                "title": meta.title,
+                "artist": meta.artist,
+                "album": meta.album,
+                "duration": meta.duration_secs,
+                "sampleRate": meta.original_sample_rate,
+                "bitsPerSample": meta.bits_per_sample,
+                "channels": meta.channels,
+                "bitrate": meta.bit_rate,
+                "codec": meta.codec,
+                "coverPath": meta.cover,
+                "coverFileName": cover_file_name,
+                "outputSampleRate": output_rate,
+                "outputChannels": output_channels,
+                "embeddedLyric": meta.embedded_lyric,
+                "externalLyrics": external_lyrics,
+            }))
+        }
         None => anyhow::bail!("load superseded"),
     }
 }

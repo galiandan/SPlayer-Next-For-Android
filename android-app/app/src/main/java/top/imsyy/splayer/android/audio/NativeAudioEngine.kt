@@ -2,6 +2,7 @@ package top.imsyy.splayer.android.audio
 
 import android.content.Context
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -58,10 +59,44 @@ data class TrackMetadata(
     val bitrate: Int = 0,
     val codec: String = "",
     val coverPath: String? = null,
+    val coverFileName: String? = null,
     val outputSampleRate: Int = 0,
     val outputChannels: Int = 0,
+    val embeddedLyric: String? = null,
+    val externalLyrics: JSONArray? = null,
     val error: String? = null,
 ) {
+    /** 转换为给 WebView 使用的 JSON（封面自动映射至 https://splayer.local/covers/） */
+    fun toWebJson(): JSONObject {
+        val obj = JSONObject()
+        obj.put("ok", ok)
+        if (!ok) {
+            obj.put("error", error ?: "加载失败")
+            return obj
+        }
+        obj.put("title", title)
+        obj.put("artist", artist)
+        obj.put("album", album)
+        obj.put("duration", duration)
+        obj.put("sampleRate", sampleRate)
+        obj.put("bitsPerSample", bitsPerSample)
+        obj.put("channels", channels)
+        obj.put("bitrate", bitrate)
+        obj.put("codec", codec)
+        obj.put("outputSampleRate", outputSampleRate)
+        obj.put("outputChannels", outputChannels)
+        if (!coverFileName.isNullOrBlank()) {
+            obj.put("coverUrl", "https://splayer.local/covers/$coverFileName")
+        }
+        if (!embeddedLyric.isNullOrBlank()) {
+            obj.put("embeddedLyric", embeddedLyric)
+        }
+        if (externalLyrics != null && externalLyrics.length() > 0) {
+            obj.put("externalLyrics", externalLyrics)
+        }
+        return obj
+    }
+
     companion object {
         fun fromJson(raw: String?): TrackMetadata {
             if (raw.isNullOrBlank()) {
@@ -85,8 +120,11 @@ data class TrackMetadata(
                     bitrate = obj.optInt("bitrate", 0),
                     codec = obj.optString("codec", ""),
                     coverPath = obj.optString("coverPath").takeIf { it.isNotBlank() },
+                    coverFileName = obj.optString("coverFileName").takeIf { it.isNotBlank() },
                     outputSampleRate = obj.optInt("outputSampleRate", 0),
                     outputChannels = obj.optInt("outputChannels", 0),
+                    embeddedLyric = obj.optString("embeddedLyric").takeIf { it.isNotBlank() },
+                    externalLyrics = obj.optJSONArray("externalLyrics"),
                 )
             } catch (e: Exception) {
                 TrackMetadata(ok = false, error = "解析元信息失败: ${e.message}")
@@ -107,6 +145,25 @@ data class PlayerSnapshot(
     val normalizationEnabled: Boolean = false,
 ) {
     val isPlaying: Boolean get() = state == "playing"
+
+    fun toWebJson(fft: FloatArray? = null): JSONObject {
+        val obj = JSONObject()
+        obj.put("state", state)
+        obj.put("position", position)
+        obj.put("duration", duration)
+        obj.put("volume", volume.toDouble())
+        obj.put("isFinished", isFinished)
+        obj.put("speed", speed.toDouble())
+        obj.put("pitch", pitch)
+        obj.put("equalizerEnabled", equalizerEnabled)
+        obj.put("normalizationEnabled", normalizationEnabled)
+        if (fft != null && fft.isNotEmpty()) {
+            val arr = JSONArray()
+            for (v in fft) arr.put(v.toDouble())
+            obj.put("fft", arr)
+        }
+        return obj
+    }
 
     companion object {
         fun fromJson(raw: String?): PlayerSnapshot {

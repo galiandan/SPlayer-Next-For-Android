@@ -8,6 +8,7 @@ local.properties
 build/
 app/build/
 app/src/main/jniLibs/
+app/src/main/assets/web/
 *.apk
 *.aab
 *.so
