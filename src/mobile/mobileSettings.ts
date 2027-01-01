@@ -25,6 +25,8 @@ export interface MobilePrefs {
   showRomanization: boolean;
   showRuby: boolean;
   enableLyricBlur: boolean;
+  lyricBlurMaxPx: number;
+  lyricBlurCurve: number;
   hidePassedLines: boolean;
   bgAlwaysBelow: boolean;
   useAMSpring: boolean;
@@ -57,6 +59,8 @@ export const createDefaultMobilePrefs = (): MobilePrefs => ({
   showRomanization: true,
   showRuby: true,
   enableLyricBlur: false,
+  lyricBlurMaxPx: 2.0,
+  lyricBlurCurve: 1.2,
   hidePassedLines: false,
   bgAlwaysBelow: false,
   useAMSpring: true,

@@ -209,6 +209,53 @@ const enableLyricBlur = computed<boolean>({
     saveMobilePrefs(mobilePrefs.value);
   },
 });
+
+// 拦截 AMLL 实例的 resolveBlurLevel，在不修改桌面组件的前提下实时调节模糊强度与过渡曲线
+type AmllBlurInternal = {
+  resolveBlurLevel?: (
+    index: number,
+    isFocused: boolean,
+    isInViewport: boolean,
+    snapshot: unknown,
+  ) => number;
+  calcLayout?: (reason: string) => void;
+  __splayerOrigResolveBlur?: (
+    index: number,
+    isFocused: boolean,
+    isInViewport: boolean,
+    snapshot: unknown,
+  ) => number;
+};
+
+const syncAmllBlurParams = (): void => {
+  const player = amllRef.value?.lyricPlayer as unknown as AmllBlurInternal | undefined;
+  if (!player || typeof player.resolveBlurLevel !== "function") return;
+  if (!player.__splayerOrigResolveBlur) {
+    player.__splayerOrigResolveBlur = player.resolveBlurLevel.bind(player);
+    player.resolveBlurLevel = (index, isFocused, isInViewport, snapshot) => {
+      const base = player.__splayerOrigResolveBlur?.(index, isFocused, isInViewport, snapshot) ?? 0;
+      if (base <= 0) return 0;
+      const maxBlur = Math.max(0, Math.min(5, mobilePrefs.value.lyricBlurMaxPx));
+      if (maxBlur <= 0.01) return 0;
+      const curve = Math.max(0.5, Math.min(2.5, mobilePrefs.value.lyricBlurCurve));
+      return maxBlur * Math.pow(Math.min(5, base) / 5, curve);
+    };
+  }
+  player.calcLayout?.("config-change");
+};
+
+watch(
+  () => [
+    amllRef.value?.lyricPlayer,
+    mobilePrefs.value.enableLyricBlur,
+    mobilePrefs.value.lyricBlurMaxPx,
+    mobilePrefs.value.lyricBlurCurve,
+  ],
+  () => {
+    void nextTick(() => syncAmllBlurParams());
+  },
+  { immediate: true },
+);
 const originalLyricSnapshot = ref<LyricSnapshot | null>(null);
 const lyricRollbackStack = ref<LyricSnapshot[]>([]);
 const lyricSearchQuery = ref("");
@@ -2687,6 +2734,7 @@ onUnmounted(() => {
                 :show-romanization="showRomanization"
                 :show-word-romanization="showRomanization"
                 :initial-time="positionMs"
+                @ready="syncAmllBlurParams"
                 @seek="handleLyricSeek"
               />
               <div v-else class="am-np-empty-lyric">
@@ -2994,6 +3042,52 @@ onUnmounted(() => {
           <span class="am-table-label">显示音译</span>
           <span class="ios-switch" :class="{ on: showRomanization }" />
         </div>
+        <div class="am-table-row" @click="enableLyricBlur = !enableLyricBlur">
+          <span class="am-table-label">歌词景深模糊</span>
+          <span class="ios-switch" :class="{ on: enableLyricBlur }" />
+        </div>
+        <template v-if="enableLyricBlur">
+          <div class="am-slider-row">
+            <div class="am-slider-head">
+              <span>最大模糊强度</span>
+              <span class="am-slider-val">{{ mobilePrefs.lyricBlurMaxPx.toFixed(1) }} px</span>
+            </div>
+            <input
+              type="range"
+              class="ios-range"
+              min="0"
+              max="5"
+              step="0.2"
+              :value="mobilePrefs.lyricBlurMaxPx"
+              @input="
+                patchMobilePref(
+                  'lyricBlurMaxPx',
+                  Number(($event.target as HTMLInputElement).value),
+                )
+              "
+            />
+          </div>
+          <div class="am-slider-row">
+            <div class="am-slider-head">
+              <span>距离过渡曲线</span>
+              <span class="am-slider-val">{{ mobilePrefs.lyricBlurCurve.toFixed(1) }}</span>
+            </div>
+            <input
+              type="range"
+              class="ios-range"
+              min="0.5"
+              max="2.5"
+              step="0.1"
+              :value="mobilePrefs.lyricBlurCurve"
+              @input="
+                patchMobilePref(
+                  'lyricBlurCurve',
+                  Number(($event.target as HTMLInputElement).value),
+                )
+              "
+            />
+          </div>
+        </template>
         <button class="am-table-row btn last" @click="handlePickLyric">
           <span class="am-table-label">导入本地歌词文件</span>
           <MobileIcon name="chevron-right" :size="16" class="am-chevron" />

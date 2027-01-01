@@ -527,6 +527,97 @@ const submitImport = (): void => {
             <span class="am-table-label">歌词景深模糊</span>
             <span class="ios-switch" :class="{ on: prefs.enableLyricBlur }" />
           </div>
+          <template v-if="prefs.enableLyricBlur">
+            <div class="am-group-pad border-top">
+              <div class="ms-sub-caption">模糊预设（推荐「均衡」，5.0 px 为原版）</div>
+              <div class="ms-chip-grid">
+                <button
+                  class="am-preset-pill"
+                  :class="{
+                    active:
+                      Math.abs(prefs.lyricBlurMaxPx - 1.6) < 0.05 &&
+                      Math.abs(prefs.lyricBlurCurve - 1.6) < 0.05,
+                  }"
+                  @click="
+                    emit('patch-pref', 'lyricBlurMaxPx', 1.6);
+                    emit('patch-pref', 'lyricBlurCurve', 1.6);
+                  "
+                >
+                  轻柔
+                </button>
+                <button
+                  class="am-preset-pill"
+                  :class="{
+                    active:
+                      Math.abs(prefs.lyricBlurMaxPx - 2.0) < 0.05 &&
+                      Math.abs(prefs.lyricBlurCurve - 1.2) < 0.05,
+                  }"
+                  @click="
+                    emit('patch-pref', 'lyricBlurMaxPx', 2.0);
+                    emit('patch-pref', 'lyricBlurCurve', 1.2);
+                  "
+                >
+                  均衡
+                </button>
+                <button
+                  class="am-preset-pill"
+                  :class="{
+                    active:
+                      Math.abs(prefs.lyricBlurMaxPx - 5.0) < 0.05 &&
+                      Math.abs(prefs.lyricBlurCurve - 1.0) < 0.05,
+                  }"
+                  @click="
+                    emit('patch-pref', 'lyricBlurMaxPx', 5.0);
+                    emit('patch-pref', 'lyricBlurCurve', 1.0);
+                  "
+                >
+                  原版
+                </button>
+              </div>
+            </div>
+            <div class="am-slider-row">
+              <div class="am-slider-head">
+                <span>最大模糊强度</span>
+                <span class="am-slider-val">{{ prefs.lyricBlurMaxPx.toFixed(1) }} px</span>
+              </div>
+              <input
+                type="range"
+                class="ios-range"
+                min="0"
+                max="5"
+                step="0.2"
+                :value="prefs.lyricBlurMaxPx"
+                @input="
+                  emit(
+                    'patch-pref',
+                    'lyricBlurMaxPx',
+                    Number(($event.target as HTMLInputElement).value),
+                  )
+                "
+              />
+            </div>
+            <div class="am-slider-row">
+              <div class="am-slider-head">
+                <span>距离过渡曲线</span>
+                <span class="am-slider-val">{{ prefs.lyricBlurCurve.toFixed(1) }}</span>
+              </div>
+              <input
+                type="range"
+                class="ios-range"
+                min="0.5"
+                max="2.5"
+                step="0.1"
+                :value="prefs.lyricBlurCurve"
+                @input="
+                  emit(
+                    'patch-pref',
+                    'lyricBlurCurve',
+                    Number(($event.target as HTMLInputElement).value),
+                  )
+                "
+              />
+            </div>
+          </template>
           <div
             class="am-table-row"
             @click="emit('patch-pref', 'hidePassedLines', !prefs.hidePassedLines)"
