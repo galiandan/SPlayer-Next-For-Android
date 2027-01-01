@@ -268,6 +268,7 @@ export interface SPlayerAndroidBridge {
   getCacheStats(): string;
   clearCache(target: string): string;
   getAppInfo(): string;
+  hapticFeedback(kind: string): void;
 }
 
 declare global {

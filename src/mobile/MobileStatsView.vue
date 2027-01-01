@@ -317,4 +317,38 @@ const topTracks = computed(() => props.data.topTracks.map((r) => r.track));
   font-size: 14px;
   color: rgba(235, 235, 245, 0.5);
 }
+
+.mp-back,
+.mp-action,
+.mp-seg-item,
+.mp-kpi-card,
+.mp-row {
+  transition:
+    transform var(--dur-press-out, 180ms) var(--ease-spring-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background 140ms ease,
+    opacity 140ms ease;
+}
+
+.mp-back:active,
+.mp-action:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.9);
+  opacity: 0.78;
+}
+
+.mp-seg-item:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.96);
+}
+
+.mp-kpi-card:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.97);
+}
+
+.mp-row:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.99);
+  background: rgba(255, 255, 255, 0.06);
+}
 </style>

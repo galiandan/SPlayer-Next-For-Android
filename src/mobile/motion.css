@@ -1,0 +1,188 @@
+/* 移动端统一动效令牌与过渡动画：快起急刹、并行切换、仅合成层属性 */
+
+:root {
+  --ease-press-in: cubic-bezier(0.2, 0, 0, 1);
+  --ease-spring-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-ios-nav: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-pop: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  --dur-press-in: 75ms;
+  --dur-press-out: 180ms;
+  --dur-tab: 170ms;
+  --dur-push: 240ms;
+  --dur-pop: 210ms;
+  --dur-sheet-in: 270ms;
+  --dur-sheet-out: 200ms;
+  --dur-drawer-in: 230ms;
+  --dur-drawer-out: 170ms;
+}
+
+/* 顶层 Tab 切换：轻快微抬淡入，避免大距离滑动带来的眩晕与拖沓 */
+.am-tab-enter-active {
+  transition:
+    opacity var(--dur-tab) var(--ease-spring-out),
+    transform var(--dur-tab) var(--ease-spring-out);
+  will-change: opacity, transform;
+}
+.am-tab-leave-active {
+  display: none;
+}
+.am-tab-enter-from {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0);
+}
+
+/* 二级页 Push / Pop：并行微视差，彻底消除 mode="out-in" 的等待空档 */
+.am-push-stack {
+  position: relative;
+  width: 100%;
+  min-height: 100%;
+}
+
+.am-push-enter-active,
+.am-push-leave-active,
+.am-pop-enter-active,
+.am-pop-leave-active {
+  will-change: transform, opacity;
+}
+
+.am-push-enter-active {
+  transition:
+    transform var(--dur-push) var(--ease-ios-nav),
+    opacity 190ms var(--ease-spring-out);
+  z-index: 2;
+}
+.am-push-leave-active {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  transition:
+    transform var(--dur-push) var(--ease-ios-nav),
+    opacity 200ms ease;
+  z-index: 1;
+  pointer-events: none;
+}
+.am-push-enter-from {
+  transform: translate3d(26%, 0, 0);
+  opacity: 0.35;
+}
+.am-push-leave-to {
+  transform: translate3d(-10%, 0, 0);
+  opacity: 0.45;
+}
+
+.am-pop-enter-active {
+  transition:
+    transform var(--dur-pop) var(--ease-ios-nav),
+    opacity 180ms var(--ease-spring-out);
+  z-index: 1;
+}
+.am-pop-leave-active {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  transition:
+    transform var(--dur-pop) var(--ease-ios-nav),
+    opacity 160ms ease;
+  z-index: 2;
+  pointer-events: none;
+}
+.am-pop-enter-from {
+  transform: translate3d(-10%, 0, 0);
+  opacity: 0.45;
+}
+.am-pop-leave-to {
+  transform: translate3d(26%, 0, 0);
+  opacity: 0;
+}
+
+/* 抽屉进退场与抽屉间快速原地切换 */
+.am-drawer-enter-active {
+  transition:
+    transform var(--dur-drawer-in) var(--ease-ios-nav),
+    opacity 160ms ease;
+  will-change: transform, opacity;
+}
+.am-drawer-leave-active {
+  transition:
+    transform var(--dur-drawer-out) var(--ease-press-in),
+    opacity 150ms ease;
+  will-change: transform, opacity;
+}
+.am-drawer-enter-from,
+.am-drawer-leave-to {
+  transform: translate3d(0, 100%, 0);
+  opacity: 0.85;
+}
+
+/* 专属微反馈关键帧 */
+@keyframes am-heart-pop {
+  0% {
+    transform: scale(1);
+  }
+  28% {
+    transform: scale(0.72);
+  }
+  62% {
+    transform: scale(1.24);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes am-heart-unpop {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(0.82);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes am-tab-bounce {
+  0% {
+    transform: scale(0.86);
+  }
+  55% {
+    transform: scale(1.08);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes am-icon-pop {
+  0% {
+    transform: scale(0.78);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.am-heart-anim-like {
+  animation: am-heart-pop 260ms var(--ease-spring-out);
+}
+
+.am-heart-anim-unlike {
+  animation: am-heart-unpop 180ms var(--ease-spring-out);
+}
+
+.am-tab-item.active svg {
+  animation: am-tab-bounce 220ms var(--ease-spring-out);
+}
+
+.am-play-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  animation: am-icon-pop 150ms var(--ease-spring-out);
+}

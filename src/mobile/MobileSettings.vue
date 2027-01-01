@@ -120,7 +120,18 @@ const currentCacheLimitLabel = computed(
       ?.label ?? `${props.songCacheConfig.sizeLimitMb} MB`,
 );
 
+const navTransition = ref<"am-push" | "am-pop">("am-push");
+
+watch(
+  () => props.section,
+  (next, prev) => {
+    if (next === "home" && prev !== "home") navTransition.value = "am-pop";
+    else if (prev === "home" && next !== "home") navTransition.value = "am-push";
+  },
+);
+
 const goSection = (next: SettingsSection): void => {
+  navTransition.value = "am-push";
   emit("update:section", next);
   if (next === "storage") {
     emit("refresh-cache");
@@ -131,6 +142,7 @@ const goSection = (next: SettingsSection): void => {
 
 const handleBack = (): void => {
   if (props.section !== "home") {
+    navTransition.value = "am-pop";
     emit("update:section", "home");
     return;
   }
@@ -157,7 +169,8 @@ const submitImport = (): void => {
 
     <h1 class="am-large-title sub">{{ sectionTitleMap[section] }}</h1>
 
-    <Transition name="stage-fade" mode="out-in">
+    <div class="am-push-stack">
+      <Transition :name="navTransition">
       <!-- ==================== 设置首页 ==================== -->
       <div v-if="section === 'home'" key="home" class="ms-pane">
         <div class="am-group-label">界面与体验</div>
@@ -303,11 +316,18 @@ const submitImport = (): void => {
             <span class="ios-switch" :class="{ on: prefs.showSpectrum }" />
           </div>
           <div
-            class="am-table-row last"
+            class="am-table-row"
             @click="emit('patch-pref', 'reduceMotion', !prefs.reduceMotion)"
           >
             <span class="am-table-label">减少动态效果</span>
             <span class="ios-switch" :class="{ on: prefs.reduceMotion }" />
+          </div>
+          <div
+            class="am-table-row last"
+            @click="emit('patch-pref', 'hapticEnabled', !prefs.hapticEnabled)"
+          >
+            <span class="am-table-label">触感震动反馈</span>
+            <span class="ios-switch" :class="{ on: prefs.hapticEnabled }" />
           </div>
         </div>
         <p class="am-group-footer">
@@ -1048,11 +1068,17 @@ const submitImport = (): void => {
       <!-- ==================== 关于 ==================== -->
       <div v-else key="about" class="ms-pane">
         <div class="ms-about-hero">
-          <div class="ms-about-logo">S</div>
+          <div class="ms-about-logo">
+            <svg viewBox="0 0 1024 1024" width="48" height="48" aria-hidden="true">
+              <path d="M511.764091 131.708086a446.145957 446.145957 0 1 0 446.145957 446.145957 446.145957 446.145957 0 0 0-446.145957-446.145957z m0 519.76004A71.829499 71.829499 0 1 1 583.59359 580.530919 72.275645 72.275645 0 0 1 511.764091 651.468126z" fill="#F55E55" />
+              <path d="M802.205109 0.541175l-168.197026 37.030114a67.814185 67.814185 0 0 0-53.091369 66.029602V223.614153l3.569168 349.778431h114.213365V223.614153h108.859613a26.322611 26.322611 0 0 0 26.768758-26.322611V26.863786a26.768757 26.768757 0 0 0-32.122509-26.322611z" fill="#F9BBB8" />
+              <path d="M511.764091 386.457428a186.935156 186.935156 0 1 0 186.935156 186.48901A186.935156 186.935156 0 0 0 511.764091 386.457428z m0 264.564552a71.383353 71.383353 0 1 1 71.383353-71.383353 71.383353 71.383353 0 0 1-71.383353 71.383353z" fill="#F9BBB8" />
+            </svg>
+          </div>
           <div class="ms-about-name">SPlayer Next</div>
           <div class="ms-about-ver">
-            Android 移植版 v{{ appInfo?.versionName || "0.1.0-alpha" }} （Build
-            {{ appInfo?.versionCode ?? 1 }}）
+            Android 移植版 v{{ appInfo?.versionName || "0.2.0-alpha" }} （Build
+            {{ appInfo?.versionCode ?? 2 }}）
           </div>
         </div>
 
@@ -1090,7 +1116,8 @@ const submitImport = (): void => {
           播放核心复用 SPlayer-Next 原版 Rust audio-engine（AAudio），歌词界面复用 Vue 3 与 AMLL
         </p>
       </div>
-    </Transition>
+      </Transition>
+    </div>
   </div>
 </template>
 
@@ -1483,14 +1510,11 @@ const submitImport = (): void => {
   width: 68px;
   height: 68px;
   border-radius: 18px;
-  background: linear-gradient(145deg, #fa2d48, #b5152e);
+  background: #ffffff;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 36px;
-  font-weight: 800;
-  color: #ffffff;
-  box-shadow: 0 10px 28px rgba(250, 45, 72, 0.3);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
   margin-bottom: 6px;
 }
 
@@ -1504,5 +1528,44 @@ const submitImport = (): void => {
 .ms-about-ver {
   font-size: 13px;
   color: rgba(235, 235, 245, 0.6);
+}
+
+.am-nav-back,
+.am-table-row.btn,
+.am-seg-item,
+.am-preset-pill,
+.ms-mini-action,
+.am-primary-btn {
+  transition:
+    transform var(--dur-press-out, 180ms) var(--ease-spring-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background 140ms ease,
+    opacity 140ms ease;
+}
+
+.am-nav-back:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.92);
+  opacity: 0.78;
+}
+
+.am-table-row.btn:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.99);
+}
+
+.am-table-row:active .ios-switch::after {
+  width: 31px;
+}
+
+.am-table-row:active .ios-switch.on::after {
+  transform: translateX(16px);
+}
+
+.am-seg-item:active,
+.am-preset-pill:active,
+.ms-mini-action:active,
+.am-primary-btn:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.95);
 }
 </style>

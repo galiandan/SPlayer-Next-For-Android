@@ -17,6 +17,7 @@ export interface MobilePrefs {
   bgEngine: PlayerBgRenderer;
   showSpectrum: boolean;
   reduceMotion: boolean;
+  hapticEnabled: boolean;
   songListStyle: SongListStyle;
   timeFormat: TimeDisplayFormat;
   searchPlayBehavior: PlayBehavior;
@@ -52,6 +53,7 @@ export const createDefaultMobilePrefs = (): MobilePrefs => ({
   bgEngine: "mesh",
   showSpectrum: false,
   reduceMotion: false,
+  hapticEnabled: true,
   songListStyle: "comfortable",
   timeFormat: "remaining",
   searchPlayBehavior: "current",

@@ -253,4 +253,32 @@ const statusText = (item: NativeDownloadItem): string => {
   align-items: center;
   justify-content: center;
 }
+
+.md-back,
+.md-row,
+.md-pill,
+.md-del {
+  transition:
+    transform var(--dur-press-out, 180ms) var(--ease-spring-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background 140ms ease,
+    opacity 140ms ease;
+}
+
+.md-back:active,
+.md-del:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.88);
+  opacity: 0.78;
+}
+
+.md-pill:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.92);
+}
+
+.md-row:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.99);
+  background: rgba(255, 255, 255, 0.06);
+}
 </style>

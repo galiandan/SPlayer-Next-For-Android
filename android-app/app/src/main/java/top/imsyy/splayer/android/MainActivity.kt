@@ -18,6 +18,7 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Log
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
@@ -1213,5 +1214,27 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getAppInfo(): String = buildAppInfoJson().toString()
+
+        /** 触发轻量触感震动反馈（无需额外震动权限） */
+        @JavascriptInterface
+        fun hapticFeedback(kind: String) {
+            uiHandler.post {
+                val constant = when (kind) {
+                    "confirm" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        HapticFeedbackConstants.CONFIRM
+                    } else {
+                        HapticFeedbackConstants.VIRTUAL_KEY
+                    }
+                    "tap" -> HapticFeedbackConstants.VIRTUAL_KEY
+                    else -> HapticFeedbackConstants.CLOCK_TICK
+                }
+                runCatching {
+                    webView.performHapticFeedback(
+                        constant,
+                        HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+                    )
+                }
+            }
+        }
     }
 }

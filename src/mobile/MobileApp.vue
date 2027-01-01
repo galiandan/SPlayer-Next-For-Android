@@ -48,6 +48,7 @@ import {
   type OnlinePlatform,
   type OnlinePlaylist,
 } from "./platformApi";
+import "./motion.css";
 import { convertLyricLinesCjk } from "./cjkConvert";
 import MobileDownloadsView from "./MobileDownloadsView.vue";
 import MobileIcon from "./MobileIcon.vue";
@@ -171,6 +172,68 @@ const syncPrefsToSettingsStore = (): void => {
   settings.lyric.amllResetLineTimestamps = p.amllResetLineTimestamps;
 };
 syncPrefsToSettingsStore();
+
+// 原生轻量触感震动反馈
+const triggerHaptic = (kind: "tick" | "tap" | "confirm" = "tick"): void => {
+  if (!mobilePrefs.value.hapticEnabled) return;
+  getAndroidBridge()?.hapticFeedback(kind);
+};
+
+// 红心点亮弹出动画类
+const heartAnimClass = ref("");
+let heartAnimTimer: ReturnType<typeof setTimeout> | null = null;
+const pulseHeartAnim = (liked: boolean): void => {
+  heartAnimClass.value = "";
+  if (heartAnimTimer) clearTimeout(heartAnimTimer);
+  void nextTick(() => {
+    heartAnimClass.value = liked ? "am-heart-anim-like" : "am-heart-anim-unlike";
+    heartAnimTimer = setTimeout(() => {
+      heartAnimClass.value = "";
+      heartAnimTimer = null;
+    }, 280);
+  });
+};
+
+// Tab 切换（附带轻量触感震动）
+const switchTab = (tab: TabKey): void => {
+  if (activeTab.value === tab) return;
+  triggerHaptic("tick");
+  activeTab.value = tab;
+};
+
+// 二级页 Push/Pop 动画方向追踪
+const libNavDir = ref<"am-push" | "am-pop">("am-push");
+const discoverNavDir = ref<"am-push" | "am-pop">("am-push");
+const accountNavDir = ref<"am-push" | "am-pop">("am-push");
+
+const libViewKey = computed(() =>
+  librarySubOpen.value && selectedGroupKey.value
+    ? `group:${selectedGroupKey.value}`
+    : librarySubOpen.value
+      ? `sub:${libraryView.value}`
+      : "root",
+);
+const libDepth = computed(() =>
+  librarySubOpen.value && selectedGroupKey.value ? 2 : librarySubOpen.value ? 1 : 0,
+);
+watch(libDepth, (next, prev) => {
+  libNavDir.value = next >= prev ? "am-push" : "am-pop";
+});
+
+watch(activePlaylist, (next, prev) => {
+  discoverNavDir.value = next && !prev ? "am-push" : "am-pop";
+});
+
+const accountViewKey = computed(() => {
+  if (showSettingsPage.value) return "settings";
+  if (accountSubView.value === "stats") return "stats";
+  if (accountSubView.value === "downloads") return "downloads";
+  if (accountPlaylist.value) return `pl:${accountPlaylist.value.id}`;
+  return "root";
+});
+watch(accountViewKey, (next, prev) => {
+  accountNavDir.value = next !== "root" && prev === "root" ? "am-push" : next === "root" ? "am-pop" : "am-push";
+});
 
 const powerMode = computed<PowerMode>({
   get: () => mobilePrefs.value.powerMode,
@@ -777,6 +840,11 @@ const patchMobilePref = (key: keyof MobilePrefs, value: MobilePrefs[keyof Mobile
   };
   saveMobilePrefs(mobilePrefs.value);
   syncPrefsToSettingsStore();
+  if (key === "hapticEnabled" && value === true) {
+    triggerHaptic("confirm");
+  } else if (key !== "lyricBlurMaxPx" && key !== "lyricBlurCurve" && key !== "alignPosition" && key !== "wordFadeWidth") {
+    triggerHaptic("tick");
+  }
   if (key === "lyricReturnDelayMs" && Number(value) <= 0) {
     clearLyricReturnTimer();
   }
@@ -1253,6 +1321,8 @@ const toggleLikeTrack = async (item: MobileQueueItem | null | undefined): Promis
   if (!item) return;
   const key = stableTrackKey(item);
   const nextLiked = !isTrackLiked(item);
+  pulseHeartAnim(nextLiked);
+  triggerHaptic(nextLiked ? "confirm" : "tick");
   const bridge = getAndroidBridge();
   if (bridge) {
     const curLocal = bridge.isLocalFavorite(key);
@@ -1623,6 +1693,7 @@ const enqueueTrack = (item: MobileQueueItem): void => {
 const togglePlay = (): void => {
   const bridge = getAndroidBridge();
   if (!bridge) return;
+  triggerHaptic("tap");
   const nextState: "playing" | "paused" = isPlaying.value ? "paused" : "playing";
   pendingPlayState = nextState;
   pendingPlayUntil = performance.now() + 600;
@@ -1634,6 +1705,7 @@ const togglePlay = (): void => {
 };
 
 const selectNcmQuality = (level: string): void => {
+  triggerHaptic("confirm");
   const changed = ncmQuality.value !== level;
   ncmQuality.value = level;
   const shouldReload = changed && currentSource.value === "ncm" && hasTrack.value;
@@ -1915,18 +1987,21 @@ const handleResetPrefs = (): void => {
 };
 
 const skipPrev = (): void => {
+  triggerHaptic("tap");
   loadingTrack.value = true;
   lastLyricTrackKey = "";
   getAndroidBridge()?.prev();
 };
 
 const skipNext = (): void => {
+  triggerHaptic("tap");
   loadingTrack.value = true;
   lastLyricTrackKey = "";
   getAndroidBridge()?.next();
 };
 
 const cycleRepeatMode = (): void => {
+  triggerHaptic("tick");
   const next = repeatMode.value === "list" ? "one" : repeatMode.value === "one" ? "off" : "list";
   repeatMode.value = next;
   getAndroidBridge()?.setRepeatMode(next);
@@ -1934,6 +2009,7 @@ const cycleRepeatMode = (): void => {
 };
 
 const toggleShuffleMode = (): void => {
+  triggerHaptic("tick");
   const next = shuffleMode.value === "on" ? "off" : "on";
   shuffleMode.value = next;
   getAndroidBridge()?.setShuffleMode(next);
@@ -2173,16 +2249,35 @@ const drawSpectrum = (timestamp: number): void => {
   spectrumRaf = requestAnimationFrame(drawSpectrum);
 };
 
-// 全屏播放器下拉关闭手势
+// 全屏播放器真跟手下拉关闭手势（阻尼位移 + 速度判定）
+const npDragY = ref(0);
+const npDragging = ref(false);
 let sheetDragStartY = 0;
+let sheetDragStartAt = 0;
 const onPlayerHeaderTouchStart = (e: TouchEvent): void => {
   sheetDragStartY = e.touches[0]?.clientY ?? 0;
+  sheetDragStartAt = performance.now();
+  npDragging.value = true;
+};
+const onPlayerHeaderTouchMove = (e: TouchEvent): void => {
+  if (!npDragging.value) return;
+  const curY = e.touches[0]?.clientY ?? sheetDragStartY;
+  const delta = curY - sheetDragStartY;
+  npDragY.value = delta > 0 ? delta * 0.92 : delta * 0.14;
 };
 const onPlayerHeaderTouchEnd = (e: TouchEvent): void => {
-  const endY = e.changedTouches[0]?.clientY ?? 0;
-  if (endY - sheetDragStartY > 64) {
+  const endY = e.changedTouches[0]?.clientY ?? sheetDragStartY;
+  const delta = endY - sheetDragStartY;
+  const elapsed = Math.max(1, performance.now() - sheetDragStartAt);
+  const velocity = delta / elapsed; // px/ms
+  npDragging.value = false;
+  if (delta > 88 || (delta > 36 && velocity > 0.45)) {
+    npDragY.value = 0;
+    triggerHaptic("tick");
     playerExpanded.value = false;
+    return;
   }
+  npDragY.value = 0;
 };
 
 const handleBackPressed = (): boolean => {
@@ -2401,6 +2496,7 @@ onUnmounted(() => {
   document.removeEventListener("visibilitychange", onVisibilityChange);
   clearLyricReturnTimer();
   if (toastTimer) clearTimeout(toastTimer);
+  if (heartAnimTimer) clearTimeout(heartAnimTimer);
   if (spectrumRaf !== 0) cancelAnimationFrame(spectrumRaf);
   delete window.__SPLAYER_BACK__;
   delete window.__SPLAYER_SAFE_AREA__;
@@ -2429,15 +2525,19 @@ onUnmounted(() => {
     <!-- 主内容滚动视图 -->
     <div
       class="am-viewport"
+      :class="{ recessed: playerExpanded }"
       :style="{
         paddingTop: `${Math.max(8, safeTop)}px`,
         paddingBottom: `${hasTrack ? 132 + safeBottom : 68 + safeBottom}px`,
       }"
     >
+      <Transition name="am-tab">
       <!-- ==================== Tab 1: 资料库（Apple Music 经典结构） ==================== -->
-      <section v-if="activeTab === 'library'" class="am-page">
+      <section v-if="activeTab === 'library'" key="library" class="am-page">
+        <div class="am-push-stack">
+        <Transition :name="libNavDir">
         <!-- 二级页面：分组详情（专辑 / 歌手 / 文件夹） -->
-        <template v-if="librarySubOpen && selectedGroupKey">
+        <div v-if="librarySubOpen && selectedGroupKey" :key="libViewKey" class="am-nav-pane">
           <div class="am-nav-bar">
             <button class="am-nav-back" @click="handleLibraryBack">
               <MobileIcon name="back" :size="20" />
@@ -2489,10 +2589,10 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
-        </template>
+        </div>
 
         <!-- 二级页面：歌曲 / 专辑网格 / 歌手 / 文件夹 -->
-        <template v-else-if="librarySubOpen">
+        <div v-else-if="librarySubOpen" :key="libViewKey" class="am-nav-pane">
           <div class="am-nav-bar">
             <button class="am-nav-back" @click="handleLibraryBack">
               <MobileIcon name="back" :size="20" />
@@ -2588,10 +2688,10 @@ onUnmounted(() => {
               <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
             </div>
           </div>
-        </template>
+        </div>
 
         <!-- 一级首页：Apple Music 经典资料库 -->
-        <template v-else>
+        <div v-else :key="'lib-root'" class="am-nav-pane">
           <header class="am-top-bar">
             <div class="am-top-spacer" />
             <div class="am-top-actions">
@@ -2680,13 +2780,17 @@ onUnmounted(() => {
             <p>未扫描到音频文件</p>
             <button class="am-solid-btn" @click="triggerScan">重新扫描</button>
           </div>
-        </template>
+        </div>
+        </Transition>
+        </div>
       </section>
 
       <!-- ==================== Tab 2: 发现（Apple Music 现在就听 / 精选推荐） ==================== -->
-      <section v-else-if="activeTab === 'discover'" class="am-page">
+      <section v-else-if="activeTab === 'discover'" key="discover" class="am-page">
+        <div class="am-push-stack">
+        <Transition :name="discoverNavDir">
         <!-- 歌单详情（Apple Music 居中大封面 + 环境底光） -->
-        <template v-if="activePlaylist">
+        <div v-if="activePlaylist" :key="`pl-${activePlaylist.id}`" class="am-nav-pane">
           <div class="am-playlist-backdrop">
             <img v-if="activePlaylist.coverUrl" :src="activePlaylist.coverUrl" alt="" />
             <div class="am-playlist-backdrop-fade" />
@@ -2743,10 +2847,10 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
-        </template>
+        </div>
 
         <!-- 发现首页 -->
-        <template v-else>
+        <div v-else key="discover-root" class="am-nav-pane">
           <header class="am-top-bar">
             <div class="am-top-spacer" />
             <button
@@ -2801,11 +2905,13 @@ onUnmounted(() => {
               </div>
             </div>
           </template>
-        </template>
+        </div>
+        </Transition>
+        </div>
       </section>
 
       <!-- ==================== Tab 3: 搜索（Apple Music 搜索 + 浏览类别） ==================== -->
-      <section v-else-if="activeTab === 'search'" class="am-page">
+      <section v-else-if="activeTab === 'search'" key="search" class="am-page">
         <div class="am-top-spacer-lg" />
         <h1 class="am-large-title">搜索</h1>
 
@@ -2889,9 +2995,11 @@ onUnmounted(() => {
       </section>
 
       <!-- ==================== Tab 4: 我的（NCM 账号 + 喜欢 + 歌单 + 设置入口） ==================== -->
-      <section v-else class="am-page">
+      <section v-else key="account" class="am-page">
+        <div class="am-push-stack">
+        <Transition :name="accountNavDir">
         <!-- 二级页面：重构后的 Apple Music 风格设置 -->
-        <template v-if="showSettingsPage">
+        <div v-if="showSettingsPage" key="settings" class="am-nav-pane">
           <MobileSettings
             v-model:section="settingsSection"
             :prefs="mobilePrefs"
@@ -2945,10 +3053,10 @@ onUnmounted(() => {
             @import-prefs="handleImportPrefs"
             @reset-prefs="handleResetPrefs"
           />
-        </template>
+        </div>
 
         <!-- 二级页面：听歌统计与历史 -->
-        <template v-else-if="accountSubView === 'stats'">
+        <div v-else-if="accountSubView === 'stats'" key="stats" class="am-nav-pane">
           <MobileStatsView
             :data="playStatsData"
             :initial-tab="statsInitialTab"
@@ -2956,10 +3064,10 @@ onUnmounted(() => {
             @refresh="refreshPlayStats"
             @play="(list, idx) => playTrackList(list, idx, true)"
           />
-        </template>
+        </div>
 
         <!-- 二级页面：离线下载管理 -->
-        <template v-else-if="accountSubView === 'downloads'">
+        <div v-else-if="accountSubView === 'downloads'" key="downloads" class="am-nav-pane">
           <MobileDownloadsView
             :items="downloads"
             @back="accountSubView = 'none'"
@@ -2968,10 +3076,10 @@ onUnmounted(() => {
             @cancel="cancelDownloadTask"
             @delete="deleteDownloadTask"
           />
-        </template>
+        </div>
 
         <!-- 二级页面：我的歌单 / 每日推荐 / 本地收藏 / 本地歌单详情 -->
-        <template v-else-if="accountPlaylist">
+        <div v-else-if="accountPlaylist" :key="`pl-${accountPlaylist.id}`" class="am-nav-pane">
           <div class="am-playlist-backdrop">
             <img v-if="accountPlaylist.coverUrl" :src="accountPlaylist.coverUrl" alt="" />
             <div class="am-playlist-backdrop-fade" />
@@ -3067,10 +3175,10 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
-        </template>
+        </div>
 
         <!-- 一级首页：我的账号与本机数据 -->
-        <template v-else>
+        <div v-else key="account-root" class="am-nav-pane">
           <header class="am-top-bar">
             <div class="am-top-spacer" />
             <div class="am-top-actions">
@@ -3281,8 +3389,11 @@ onUnmounted(() => {
               </button>
             </div>
           </template>
-        </template>
+        </div>
+        </Transition>
+        </div>
       </section>
+      </Transition>
     </div>
 
     <!-- ==================== Apple Music 悬浮磨砂 Mini Player ==================== -->
@@ -3325,7 +3436,7 @@ onUnmounted(() => {
         :key="tab.key"
         class="am-tab-item"
         :class="{ active: activeTab === tab.key }"
-        @click="activeTab = tab.key"
+        @click="switchTab(tab.key)"
       >
         <MobileIcon :name="tab.icon" :size="22" />
         <span class="am-tab-label">{{ tab.label }}</span>
@@ -3334,7 +3445,12 @@ onUnmounted(() => {
 
     <!-- ==================== Apple Music 全屏正在播放 ==================== -->
     <Transition name="sheet-up">
-      <div v-if="playerExpanded" class="am-np">
+      <div
+        v-if="playerExpanded"
+        class="am-np"
+        :class="{ dragging: npDragging }"
+        :style="npDragY !== 0 ? { transform: `translate3d(0, ${npDragY}px, 0)` } : undefined"
+      >
         <!-- 动态流体/静态模糊背景 -->
         <div class="am-np-bg">
           <BackgroundRender
@@ -3362,7 +3478,9 @@ onUnmounted(() => {
           <div
             class="am-np-top-gesture"
             @touchstart.passive="onPlayerHeaderTouchStart"
+            @touchmove.passive="onPlayerHeaderTouchMove"
             @touchend.passive="onPlayerHeaderTouchEnd"
+            @touchcancel.passive="onPlayerHeaderTouchEnd"
           >
             <button class="am-np-grabber-hit" title="收起" @click="playerExpanded = false">
               <span class="am-np-grabber" />
@@ -3382,7 +3500,7 @@ onUnmounted(() => {
               </div>
               <button
                 class="am-np-circle-btn"
-                :class="{ liked: isCurrentLiked }"
+                :class="[{ liked: isCurrentLiked }, heartAnimClass]"
                 :title="isCurrentLiked ? '取消喜欢' : '喜欢'"
                 @click="toggleLikeTrack(currentQueueItem)"
               >
@@ -3416,7 +3534,7 @@ onUnmounted(() => {
                 </div>
                 <button
                   class="am-np-circle-btn"
-                  :class="{ liked: isCurrentLiked }"
+                  :class="[{ liked: isCurrentLiked }, heartAnimClass]"
                   :title="isCurrentLiked ? '取消喜欢' : '喜欢'"
                   @click="toggleLikeTrack(currentQueueItem)"
                 >
@@ -3536,7 +3654,9 @@ onUnmounted(() => {
                 <MobileIcon name="prev" :size="25" />
               </button>
               <button class="am-trans-btn main" title="播放/暂停" @click="togglePlay">
-                <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="34" />
+                <span :key="isPlaying ? 'pause' : 'play'" class="am-play-glyph">
+                  <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="34" />
+                </span>
               </button>
               <button class="am-trans-btn side" title="下一曲" @click="skipNext">
                 <MobileIcon name="next" :size="25" />
@@ -3596,7 +3716,7 @@ onUnmounted(() => {
       <div v-if="activeDrawer !== 'none'" class="am-backdrop" @click="activeDrawer = 'none'" />
     </Transition>
 
-    <Transition name="drawer-pop">
+    <Transition name="am-drawer">
       <!-- 待播清单抽屉 -->
       <section
         v-if="activeDrawer === 'queue'"
@@ -4230,6 +4350,20 @@ button {
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
+  transform-origin: center top;
+  transition:
+    transform var(--dur-sheet-in, 270ms) var(--ease-ios-nav, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 220ms ease;
+}
+
+.am-viewport.recessed {
+  transform: scale(0.955);
+  opacity: 0.68;
+  pointer-events: none;
+}
+
+.am-nav-pane {
+  width: 100%;
 }
 
 .am-page {
@@ -5390,7 +5524,9 @@ button {
   overflow: hidden;
   box-shadow: 0 26px 64px rgba(0, 0, 0, 0.56);
   transform: scale(0.84);
-  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.42s ease;
+  transition:
+    transform 0.32s var(--ease-ios-nav, cubic-bezier(0.32, 0.72, 0, 1)),
+    box-shadow 0.32s ease;
 }
 
 .am-np-art-frame.playing {
@@ -5824,20 +5960,33 @@ button {
   text-align: center;
 }
 
-.sheet-up-enter-active,
+.sheet-up-enter-active {
+  transition:
+    transform var(--dur-sheet-in, 270ms) var(--ease-ios-nav, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 190ms ease;
+  will-change: transform, opacity;
+}
+
 .sheet-up-leave-active {
-  transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+  transition:
+    transform var(--dur-sheet-out, 200ms) var(--ease-press-in, cubic-bezier(0.2, 0, 0, 1)),
+    opacity 160ms ease;
+  will-change: transform, opacity;
 }
 
 .sheet-up-enter-from,
 .sheet-up-leave-to {
-  transform: translateY(100%);
-  opacity: 0.72;
+  transform: translate3d(0, 100%, 0);
+  opacity: 0.78;
+}
+
+.am-np.dragging {
+  transition: none !important;
 }
 
 .fade-enter-active,
 .fade-leave-active {
-  transition: opacity 0.2s ease;
+  transition: opacity 160ms ease;
 }
 
 .fade-enter-from,
@@ -6343,26 +6492,26 @@ button {
 .mini-slide-enter-active,
 .mini-slide-leave-active {
   transition:
-    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.22s ease;
+    transform 240ms var(--ease-ios-nav, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 180ms ease;
 }
 
 .mini-slide-enter-from,
 .mini-slide-leave-to {
-  transform: translateY(20px) scale(0.96);
+  transform: translate3d(0, 18px, 0) scale(0.96);
   opacity: 0;
 }
 
 .stage-fade-enter-active,
 .stage-fade-leave-active {
   transition:
-    opacity 0.22s ease,
-    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+    opacity 160ms ease,
+    transform 190ms var(--ease-spring-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .stage-fade-enter-from {
   opacity: 0;
-  transform: scale(0.97);
+  transform: scale(0.965);
 }
 
 .stage-fade-leave-to {
@@ -6370,17 +6519,51 @@ button {
   transform: scale(0.985);
 }
 
-.drawer-pop-enter-active,
-.drawer-pop-leave-active {
+.am-row-action,
+.am-mini-btn,
+.am-np-tool,
+.am-nav-back,
+.am-text-red-btn,
+.am-icon-red-btn {
   transition:
-    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.22s ease;
+    transform var(--dur-press-out, 180ms) var(--ease-spring-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity 140ms ease,
+    background 140ms ease;
 }
 
-.drawer-pop-enter-from,
-.drawer-pop-leave-to {
-  transform: translateY(100%);
-  opacity: 0.85;
+.am-row-action:active,
+.am-mini-btn:active,
+.am-np-tool:active,
+.am-icon-red-btn:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.86);
+  opacity: 0.76;
+}
+
+.am-nav-back:active,
+.am-text-red-btn:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.92);
+  opacity: 0.76;
+}
+
+.am-table-row:active .ios-switch::after {
+  width: 31px;
+}
+
+.am-table-row:active .ios-switch.on::after {
+  transform: translateX(16px);
+}
+
+.am-track-row {
+  transition:
+    transform var(--dur-press-out, 180ms) var(--ease-spring-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background 140ms ease;
+}
+
+.am-track-row:active {
+  transition-duration: var(--dur-press-in, 75ms);
+  transform: scale(0.992);
 }
 
 /* 音质真实回显与降级状态样式 */
