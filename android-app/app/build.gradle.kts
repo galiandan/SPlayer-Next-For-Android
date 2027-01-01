@@ -11,8 +11,8 @@ android {
         applicationId = "top.imsyy.splayer.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.1-alpha"
+        versionCode = 4
+        versionName = "0.2.2-alpha"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

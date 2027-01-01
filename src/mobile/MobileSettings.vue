@@ -81,16 +81,6 @@ const emit = defineEmits<{
 const showBackupBox = ref(false);
 const backupJsonInput = ref("");
 
-const sectionTitleMap: Record<SettingsSection, string> = {
-  home: "设置",
-  appearance: "外观与渲染",
-  player: "播放与音频",
-  lyric: "歌词显示与匹配",
-  platform: "在线平台与音质",
-  storage: "本地资料库与缓存",
-  about: "关于 SPlayer Next",
-};
-
 const powerModeLabel = computed(() =>
   props.prefs.powerMode === "eco" ? "省电" : props.prefs.powerMode === "balanced" ? "均衡" : "流畅",
 );
@@ -130,6 +120,18 @@ watch(
   },
 );
 
+const onBeforeNavLeave = (el: Element): void => {
+  const vp = document.querySelector(".am-viewport") as HTMLElement | null;
+  if (vp && vp.scrollTop > 0) {
+    (el as HTMLElement).style.top = `${-vp.scrollTop}px`;
+    vp.scrollTop = 0;
+  }
+};
+
+const onAfterNavLeave = (el: Element): void => {
+  (el as HTMLElement).style.top = "";
+};
+
 const goSection = (next: SettingsSection): void => {
   navTransition.value = "am-push";
   emit("update:section", next);
@@ -167,12 +169,15 @@ const submitImport = (): void => {
       </button>
     </div>
 
-    <h1 class="am-large-title sub">{{ sectionTitleMap[section] }}</h1>
-
     <div class="am-push-stack">
-      <Transition :name="navTransition">
+      <Transition
+        :name="navTransition"
+        @before-leave="onBeforeNavLeave"
+        @after-leave="onAfterNavLeave"
+      >
       <!-- ==================== 设置首页 ==================== -->
       <div v-if="section === 'home'" key="home" class="ms-pane">
+        <h1 class="am-large-title sub">设置</h1>
         <div class="am-group-label">界面与体验</div>
         <div class="am-inset-group">
           <button class="am-table-row btn" @click="goSection('appearance')">
@@ -254,7 +259,7 @@ const submitImport = (): void => {
               <span class="am-table-label">关于 SPlayer Next</span>
             </span>
             <span class="am-row-right-val">
-              <span>v{{ appInfo?.versionName || "0.2.1-alpha" }}</span>
+              <span>v{{ appInfo?.versionName || "0.2.2-alpha" }}</span>
               <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
             </span>
           </button>
@@ -266,6 +271,7 @@ const submitImport = (): void => {
 
       <!-- ==================== 外观与渲染 ==================== -->
       <div v-else-if="section === 'appearance'" key="appearance" class="ms-pane">
+        <h1 class="am-large-title sub">外观与渲染</h1>
         <div class="am-group-label">渲染与功耗</div>
         <div class="am-inset-group">
           <div class="am-group-pad">
@@ -380,6 +386,7 @@ const submitImport = (): void => {
 
       <!-- ==================== 播放与音频 ==================== -->
       <div v-else-if="section === 'player'" key="player" class="ms-pane">
+        <h1 class="am-large-title sub">播放与音频</h1>
         <div class="am-group-label">Rust 音频引擎</div>
         <div class="am-inset-group">
           <div
@@ -512,6 +519,7 @@ const submitImport = (): void => {
 
       <!-- ==================== 歌词显示与匹配 ==================== -->
       <div v-else-if="section === 'lyric'" key="lyric" class="ms-pane">
+        <h1 class="am-large-title sub">歌词显示与匹配</h1>
         <div class="am-group-label">歌词匹配来源</div>
         <div class="am-inset-group">
           <div
@@ -815,6 +823,7 @@ const submitImport = (): void => {
 
       <!-- ==================== 在线平台与音质 ==================== -->
       <div v-else-if="section === 'platform'" key="platform" class="ms-pane">
+        <h1 class="am-large-title sub">在线平台与音质</h1>
         <div class="am-group-label">NCM 账号</div>
         <div class="am-inset-group">
           <button
@@ -862,6 +871,7 @@ const submitImport = (): void => {
 
       <!-- ==================== 本地资料库与缓存 ==================== -->
       <div v-else-if="section === 'storage'" key="storage" class="ms-pane">
+        <h1 class="am-large-title sub">本地资料库与缓存</h1>
         <div class="am-group-label">在线歌曲缓存</div>
         <div class="am-inset-group">
           <div class="am-group-pad">
@@ -1067,6 +1077,7 @@ const submitImport = (): void => {
 
       <!-- ==================== 关于 ==================== -->
       <div v-else key="about" class="ms-pane">
+        <h1 class="am-large-title sub">关于 SPlayer Next</h1>
         <div class="ms-about-hero">
           <div class="ms-about-logo">
             <svg viewBox="0 0 1024 1024" width="48" height="48" aria-hidden="true">
@@ -1077,8 +1088,8 @@ const submitImport = (): void => {
           </div>
           <div class="ms-about-name">SPlayer Next</div>
           <div class="ms-about-ver">
-            Android 移植版 v{{ appInfo?.versionName || "0.2.1-alpha" }} （Build
-            {{ appInfo?.versionCode ?? 3 }}）
+            Android 移植版 v{{ appInfo?.versionName || "0.2.2-alpha" }} （Build
+            {{ appInfo?.versionCode ?? 4 }}）
           </div>
         </div>
 

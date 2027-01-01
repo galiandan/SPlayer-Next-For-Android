@@ -199,12 +199,26 @@ const switchTab = (tab: TabKey): void => {
   if (activeTab.value === tab) return;
   triggerHaptic("tick");
   activeTab.value = tab;
+  if (viewportRef.value) viewportRef.value.scrollTop = 0;
 };
 
-// 二级页 Push/Pop 动画方向追踪
+// 二级页 Push/Pop 动画方向追踪与离开页滚动冻结
+const viewportRef = ref<HTMLElement | null>(null);
 const libNavDir = ref<"am-push" | "am-pop">("am-push");
 const discoverNavDir = ref<"am-push" | "am-pop">("am-push");
 const accountNavDir = ref<"am-push" | "am-pop">("am-push");
+
+const onBeforeNavLeave = (el: Element): void => {
+  const vp = viewportRef.value;
+  if (vp && vp.scrollTop > 0) {
+    (el as HTMLElement).style.top = `${-vp.scrollTop}px`;
+    vp.scrollTop = 0;
+  }
+};
+
+const onAfterNavLeave = (el: Element): void => {
+  (el as HTMLElement).style.top = "";
+};
 
 const libViewKey = computed(() =>
   librarySubOpen.value && selectedGroupKey.value
@@ -2524,6 +2538,7 @@ onUnmounted(() => {
   >
     <!-- 主内容滚动视图 -->
     <div
+      ref="viewportRef"
       class="am-viewport"
       :class="{ recessed: playerExpanded }"
       :style="{
@@ -2535,7 +2550,11 @@ onUnmounted(() => {
       <!-- ==================== Tab 1: 资料库（Apple Music 经典结构） ==================== -->
       <section v-if="activeTab === 'library'" key="library" class="am-page">
         <div class="am-push-stack">
-        <Transition :name="libNavDir">
+        <Transition
+          :name="libNavDir"
+          @before-leave="onBeforeNavLeave"
+          @after-leave="onAfterNavLeave"
+        >
         <!-- 二级页面：分组详情（专辑 / 歌手 / 文件夹） -->
         <div v-if="librarySubOpen && selectedGroupKey" :key="libViewKey" class="am-nav-pane">
           <div class="am-nav-bar">
@@ -2788,7 +2807,11 @@ onUnmounted(() => {
       <!-- ==================== Tab 2: 发现（Apple Music 现在就听 / 精选推荐） ==================== -->
       <section v-else-if="activeTab === 'discover'" key="discover" class="am-page">
         <div class="am-push-stack">
-        <Transition :name="discoverNavDir">
+        <Transition
+          :name="discoverNavDir"
+          @before-leave="onBeforeNavLeave"
+          @after-leave="onAfterNavLeave"
+        >
         <!-- 歌单详情（Apple Music 居中大封面 + 环境底光） -->
         <div v-if="activePlaylist" :key="`pl-${activePlaylist.id}`" class="am-nav-pane">
           <div class="am-playlist-backdrop">
@@ -2997,7 +3020,11 @@ onUnmounted(() => {
       <!-- ==================== Tab 4: 我的（NCM 账号 + 喜欢 + 歌单 + 设置入口） ==================== -->
       <section v-else key="account" class="am-page">
         <div class="am-push-stack">
-        <Transition :name="accountNavDir">
+        <Transition
+          :name="accountNavDir"
+          @before-leave="onBeforeNavLeave"
+          @after-leave="onAfterNavLeave"
+        >
         <!-- 二级页面：重构后的 Apple Music 风格设置 -->
         <div v-if="showSettingsPage" key="settings" class="am-nav-pane">
           <MobileSettings
@@ -3716,7 +3743,7 @@ onUnmounted(() => {
       <div v-if="activeDrawer !== 'none'" class="am-backdrop" @click="activeDrawer = 'none'" />
     </Transition>
 
-    <Transition name="am-drawer">
+    <Transition name="am-drawer" mode="out-in">
       <!-- 待播清单抽屉 -->
       <section
         v-if="activeDrawer === 'queue'"
