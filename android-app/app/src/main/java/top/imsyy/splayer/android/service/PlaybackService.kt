@@ -9,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -20,6 +21,8 @@ import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +35,7 @@ import top.imsyy.splayer.android.audio.NativeAudioEngine
 import top.imsyy.splayer.android.audio.PlayerSnapshot
 import top.imsyy.splayer.android.audio.TrackMetadata
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 托管 Rust 音频引擎的前台播放服务，负责 MediaSession、通知栏控制、音频焦点与耳机拔出暂停
@@ -45,11 +49,16 @@ class PlaybackService : Service() {
     private val binder = LocalBinder()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var engineHandle: Long = 0L
+    private val engineHandle = AtomicLong(0L)
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
+
+    @Volatile
     private var currentMetadata: TrackMetadata? = null
+
+    @Volatile
+    private var userVolume: Float = 1.0f
     private var noisyReceiverRegistered = false
 
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -65,13 +74,15 @@ class PlaybackService : Service() {
             AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> pause()
             AudioManager.AUDIOFOCUS_GAIN -> {
-                if (engineHandle != 0L) {
-                    NativeAudioEngine.nativeSetVolume(engineHandle, 1.0f)
+                val handle = engineHandle.get()
+                if (handle != 0L) {
+                    NativeAudioEngine.nativeSetVolume(handle, userVolume)
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (engineHandle != 0L) {
-                    NativeAudioEngine.nativeSetVolume(engineHandle, 0.3f)
+                val handle = engineHandle.get()
+                if (handle != 0L) {
+                    NativeAudioEngine.nativeSetVolume(handle, userVolume * 0.3f)
                 }
             }
         }
@@ -82,10 +93,14 @@ class PlaybackService : Service() {
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         createNotificationChannel()
 
-        engineHandle = NativeAudioEngine.nativeCreate()
-        if (engineHandle != 0L) {
-            val coverDir = File(cacheDir, "covers").apply { mkdirs() }
-            NativeAudioEngine.nativeSetCoverCacheDir(engineHandle, coverDir.absolutePath)
+        if (NativeAudioEngine.isLoaded) {
+            NativeAudioEngine.nativeInit(applicationContext)
+            val created = NativeAudioEngine.nativeCreate()
+            engineHandle.set(created)
+            if (created != 0L) {
+                val coverDir = File(cacheDir, "covers").apply { mkdirs() }
+                NativeAudioEngine.nativeSetCoverCacheDir(created, coverDir.absolutePath)
+            }
         }
 
         mediaSession = MediaSessionCompat(this, "SPlayerNextSession").apply {
@@ -98,7 +113,12 @@ class PlaybackService : Service() {
             isActive = true
         }
 
-        registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        ContextCompat.registerReceiver(
+            this,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         noisyReceiverRegistered = true
     }
 
@@ -122,115 +142,150 @@ class PlaybackService : Service() {
         abandonAudioFocus()
         mediaSession.isActive = false
         mediaSession.release()
-        if (engineHandle != 0L) {
-            NativeAudioEngine.nativeDestroy(engineHandle)
-            engineHandle = 0L
+        val handle = engineHandle.getAndSet(0L)
+        if (handle != 0L) {
+            NativeAudioEngine.nativeDestroy(handle)
         }
         scope.cancel()
         super.onDestroy()
     }
 
     fun load(source: String, autoPlay: Boolean = true, onResult: (TrackMetadata) -> Unit) {
-        if (engineHandle == 0L) {
-            onResult(TrackMetadata(ok = false, error = "Rust 音频引擎初始化失败"))
+        val handle = engineHandle.get()
+        if (handle == 0L) {
+            val detail = NativeAudioEngine.loadError?.let { ": $it" } ?: ""
+            onResult(TrackMetadata(ok = false, error = "Rust 音频引擎初始化失败$detail"))
             return
         }
         scope.launch {
             if (autoPlay) requestAudioFocus()
-            val raw = NativeAudioEngine.nativeLoad(engineHandle, source, autoPlay)
+            val raw = NativeAudioEngine.nativeLoad(handle, source, autoPlay)
             val meta = TrackMetadata.fromJson(raw)
             if (meta.ok) {
                 currentMetadata = meta
                 updateMediaSessionMetadata(meta)
                 updatePlaybackState()
-                startForeground(NOTIFICATION_ID, buildNotification(meta, autoPlay))
+                promoteForeground(buildNotification(meta, autoPlay))
             }
             onResult(meta)
         }
     }
 
     fun play() {
-        if (engineHandle == 0L) return
+        val handle = engineHandle.get()
+        if (handle == 0L) return
         requestAudioFocus()
         scope.launch {
-            NativeAudioEngine.nativePlay(engineHandle)
+            val ok = NativeAudioEngine.nativePlay(handle)
             updatePlaybackState()
-            currentMetadata?.let {
-                startForeground(NOTIFICATION_ID, buildNotification(it, true))
+            if (ok) {
+                currentMetadata?.let { promoteForeground(buildNotification(it, true)) }
             }
         }
     }
 
     fun pause() {
-        if (engineHandle == 0L) return
-        NativeAudioEngine.nativePause(engineHandle)
-        updatePlaybackState()
-        currentMetadata?.let {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(NOTIFICATION_ID, buildNotification(it, false))
+        val handle = engineHandle.get()
+        if (handle == 0L) return
+        scope.launch {
+            NativeAudioEngine.nativePause(handle)
+            updatePlaybackState()
+            currentMetadata?.let {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIFICATION_ID, buildNotification(it, false))
+            }
         }
     }
 
     fun stopPlayback() {
-        if (engineHandle == 0L) return
-        NativeAudioEngine.nativeStop(engineHandle)
-        abandonAudioFocus()
-        updatePlaybackState()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        val handle = engineHandle.get()
+        if (handle == 0L) return
+        scope.launch {
+            NativeAudioEngine.nativeStop(handle)
+            abandonAudioFocus()
+            updatePlaybackState()
+            ServiceCompat.stopForeground(this@PlaybackService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
     }
 
     fun seek(positionSec: Double) {
-        if (engineHandle == 0L) return
+        val handle = engineHandle.get()
+        if (handle == 0L) return
         scope.launch {
-            NativeAudioEngine.nativeSeek(engineHandle, positionSec)
+            NativeAudioEngine.nativeSeek(handle, positionSec)
             updatePlaybackState()
         }
     }
 
     fun setVolume(volume: Float) {
-        if (engineHandle != 0L) {
-            NativeAudioEngine.nativeSetVolume(engineHandle, volume.coerceIn(0f, 1f))
+        userVolume = volume.coerceIn(0f, 1f)
+        val handle = engineHandle.get()
+        if (handle != 0L) {
+            NativeAudioEngine.nativeSetVolume(handle, userVolume)
         }
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {
-        if (engineHandle != 0L) {
-            NativeAudioEngine.nativeSetEqualizerEnabled(engineHandle, enabled)
+        val handle = engineHandle.get()
+        if (handle != 0L) {
+            NativeAudioEngine.nativeSetEqualizerEnabled(handle, enabled)
         }
     }
 
     fun setEqualizerBands(bands: FloatArray) {
-        if (engineHandle != 0L) {
-            NativeAudioEngine.nativeSetEqualizerBands(engineHandle, bands)
+        val handle = engineHandle.get()
+        if (handle != 0L) {
+            NativeAudioEngine.nativeSetEqualizerBands(handle, bands)
         }
     }
 
     fun setSpeed(speed: Float) {
-        if (engineHandle != 0L) {
-            NativeAudioEngine.nativeSetSpeed(engineHandle, speed.coerceIn(0.5f, 2.0f))
+        val handle = engineHandle.get()
+        if (handle != 0L) {
+            NativeAudioEngine.nativeSetSpeed(handle, speed.coerceIn(0.5f, 2.0f))
         }
     }
 
     fun setPitch(semitones: Int) {
-        if (engineHandle != 0L) {
-            NativeAudioEngine.nativeSetPitch(engineHandle, semitones.coerceIn(-12, 12))
+        val handle = engineHandle.get()
+        if (handle != 0L) {
+            NativeAudioEngine.nativeSetPitch(handle, semitones.coerceIn(-12, 12))
         }
     }
 
     fun setNormalizationEnabled(enabled: Boolean) {
-        if (engineHandle != 0L) {
-            NativeAudioEngine.nativeSetNormalizationEnabled(engineHandle, enabled)
+        val handle = engineHandle.get()
+        if (handle != 0L) {
+            NativeAudioEngine.nativeSetNormalizationEnabled(handle, enabled)
+        }
+    }
+
+    fun setFftEnabled(enabled: Boolean) {
+        val handle = engineHandle.get()
+        if (handle != 0L) {
+            NativeAudioEngine.nativeSetFftEnabled(handle, enabled)
         }
     }
 
     fun getSnapshot(): PlayerSnapshot {
-        if (engineHandle == 0L) return PlayerSnapshot()
-        return PlayerSnapshot.fromJson(NativeAudioEngine.nativeGetStatus(engineHandle))
+        val handle = engineHandle.get()
+        if (handle == 0L) return PlayerSnapshot()
+        return PlayerSnapshot.fromJson(NativeAudioEngine.nativeGetStatus(handle))
     }
 
     fun getFft(): FloatArray? {
-        if (engineHandle == 0L) return null
-        return NativeAudioEngine.nativeGetFft(engineHandle)
+        val handle = engineHandle.get()
+        if (handle == 0L) return null
+        return NativeAudioEngine.nativeGetFft(handle)
+    }
+
+    private fun promoteForeground(notification: Notification) {
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
     }
 
     private fun requestAudioFocus() {

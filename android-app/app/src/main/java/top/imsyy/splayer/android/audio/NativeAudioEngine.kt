@@ -1,30 +1,48 @@
 package top.imsyy.splayer.android.audio
 
+import android.content.Context
+import android.util.Log
 import org.json.JSONObject
 
 /**
  * 封装 Rust `libaudio_engine.so` 的 JNI 接口
  */
 object NativeAudioEngine {
+    private const val TAG = "NativeAudioEngine"
+
+    var isLoaded: Boolean = false
+        private set
+
+    var loadError: String? = null
+        private set
+
     init {
-        System.loadLibrary("audio_engine")
+        try {
+            System.loadLibrary("audio_engine")
+            isLoaded = true
+        } catch (t: Throwable) {
+            loadError = t.message ?: t.javaClass.simpleName
+            Log.e(TAG, "加载 libaudio_engine.so 失败", t)
+        }
     }
 
+    external fun nativeInit(context: Context)
     external fun nativeCreate(): Long
     external fun nativeDestroy(handle: Long)
-    external fun nativeLoad(handle: Long, source: String, autoPlay: Boolean): String
+    external fun nativeLoad(handle: Long, source: String, autoPlay: Boolean): String?
     external fun nativePlay(handle: Long): Boolean
     external fun nativePause(handle: Long)
     external fun nativeStop(handle: Long)
     external fun nativeSeek(handle: Long, position: Double): Boolean
     external fun nativeSetVolume(handle: Long, volume: Float)
     external fun nativeSetCoverCacheDir(handle: Long, dir: String)
-    external fun nativeGetStatus(handle: Long): String
+    external fun nativeGetStatus(handle: Long): String?
     external fun nativeSetEqualizerEnabled(handle: Long, enabled: Boolean)
     external fun nativeSetEqualizerBands(handle: Long, bands: FloatArray)
     external fun nativeSetSpeed(handle: Long, speed: Float)
     external fun nativeSetPitch(handle: Long, semitones: Int)
     external fun nativeSetNormalizationEnabled(handle: Long, enabled: Boolean)
+    external fun nativeSetFftEnabled(handle: Long, enabled: Boolean)
     external fun nativeGetFft(handle: Long): FloatArray?
 }
 
@@ -40,28 +58,39 @@ data class TrackMetadata(
     val bitrate: Int = 0,
     val codec: String = "",
     val coverPath: String? = null,
+    val outputSampleRate: Int = 0,
+    val outputChannels: Int = 0,
     val error: String? = null,
 ) {
     companion object {
-        fun fromJson(raw: String): TrackMetadata {
-            val obj = JSONObject(raw)
-            val ok = obj.optBoolean("ok", false)
-            if (!ok) {
-                return TrackMetadata(ok = false, error = obj.optString("error", "加载失败"))
+        fun fromJson(raw: String?): TrackMetadata {
+            if (raw.isNullOrBlank()) {
+                return TrackMetadata(ok = false, error = "原生引擎返回空响应")
             }
-            return TrackMetadata(
-                ok = true,
-                title = obj.optString("title", "未知曲目"),
-                artist = obj.optString("artist", "未知歌手"),
-                album = obj.optString("album", ""),
-                duration = obj.optDouble("duration", 0.0),
-                sampleRate = obj.optInt("sampleRate", 0),
-                bitsPerSample = obj.optInt("bitsPerSample", 0),
-                channels = obj.optInt("channels", 0),
-                bitrate = obj.optInt("bitrate", 0),
-                codec = obj.optString("codec", ""),
-                coverPath = obj.optString("coverPath").takeIf { it.isNotBlank() },
-            )
+            return try {
+                val obj = JSONObject(raw)
+                val ok = obj.optBoolean("ok", false)
+                if (!ok) {
+                    return TrackMetadata(ok = false, error = obj.optString("error", "加载失败"))
+                }
+                TrackMetadata(
+                    ok = true,
+                    title = obj.optString("title", "未知曲目"),
+                    artist = obj.optString("artist", "未知歌手"),
+                    album = obj.optString("album", ""),
+                    duration = obj.optDouble("duration", 0.0),
+                    sampleRate = obj.optInt("sampleRate", 0),
+                    bitsPerSample = obj.optInt("bitsPerSample", 0),
+                    channels = obj.optInt("channels", 0),
+                    bitrate = obj.optInt("bitrate", 0),
+                    codec = obj.optString("codec", ""),
+                    coverPath = obj.optString("coverPath").takeIf { it.isNotBlank() },
+                    outputSampleRate = obj.optInt("outputSampleRate", 0),
+                    outputChannels = obj.optInt("outputChannels", 0),
+                )
+            } catch (e: Exception) {
+                TrackMetadata(ok = false, error = "解析元信息失败: ${e.message}")
+            }
         }
     }
 }
@@ -80,19 +109,24 @@ data class PlayerSnapshot(
     val isPlaying: Boolean get() = state == "playing"
 
     companion object {
-        fun fromJson(raw: String): PlayerSnapshot {
-            val obj = JSONObject(raw)
-            return PlayerSnapshot(
-                state = obj.optString("state", "idle"),
-                position = obj.optDouble("position", 0.0),
-                duration = obj.optDouble("duration", 0.0),
-                volume = obj.optDouble("volume", 1.0).toFloat(),
-                isFinished = obj.optBoolean("isFinished", false),
-                speed = obj.optDouble("speed", 1.0).toFloat(),
-                pitch = obj.optInt("pitch", 0),
-                equalizerEnabled = obj.optBoolean("equalizerEnabled", false),
-                normalizationEnabled = obj.optBoolean("normalizationEnabled", false),
-            )
+        fun fromJson(raw: String?): PlayerSnapshot {
+            if (raw.isNullOrBlank()) return PlayerSnapshot()
+            return try {
+                val obj = JSONObject(raw)
+                PlayerSnapshot(
+                    state = obj.optString("state", "idle"),
+                    position = obj.optDouble("position", 0.0),
+                    duration = obj.optDouble("duration", 0.0),
+                    volume = obj.optDouble("volume", 1.0).toFloat(),
+                    isFinished = obj.optBoolean("isFinished", false),
+                    speed = obj.optDouble("speed", 1.0).toFloat(),
+                    pitch = obj.optInt("pitch", 0),
+                    equalizerEnabled = obj.optBoolean("equalizerEnabled", false),
+                    normalizationEnabled = obj.optBoolean("normalizationEnabled", false),
+                )
+            } catch (_: Exception) {
+                PlayerSnapshot()
+            }
         }
     }
 }

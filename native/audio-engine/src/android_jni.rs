@@ -1,20 +1,102 @@
 //! Android JNI 绑定层，直接复用 `InnerPlayer`、`decoder`、`dsp` 与 `output` 核心模块
 
-use std::sync::Arc;
+use std::ffi::{c_char, c_int, CString};
+use std::io;
+use std::sync::{Arc, Once};
 
 use ffmpeg_audio::HttpCancelHandle;
-use jni::objects::{JClass, JFloatArray, JString};
-use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
-use jni::JNIEnv;
+use jni::errors::LogErrorAndDefault;
+use jni::objects::{JClass, JFloatArray, JObject, JString};
+use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, JNI_FALSE, JNI_TRUE};
+use jni::EnvUnowned;
 use parking_lot::Mutex;
 use serde_json::json;
+use tracing::{error, info, warn};
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::{self, MakeWriter};
+use tracing_subscriber::prelude::*;
 
 use crate::output::playback::PlaybackHandle;
-use crate::player::{InnerPlayer, LoadedPlayback, PlayerState, SeekTake};
+use crate::player::{InnerPlayer, LoadedPlayback, PlayerEvent, PlayerState, SeekTake};
 use crate::{decoder, output};
 
+static ANDROID_CTX_INIT: Once = Once::new();
+static LOG_INIT: Once = Once::new();
+
+const ANDROID_LOG_INFO: c_int = 4;
+const ANDROID_LOG_WARN: c_int = 5;
+const ANDROID_LOG_ERROR: c_int = 6;
+const LOG_TAG: &[u8] = b"SPlayerRust\0";
+
+extern "C" {
+    fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+}
+
+fn logcat_write(prio: c_int, message: &str) {
+    let sanitized = message.replace('\0', " ");
+    if let Ok(text) = CString::new(sanitized) {
+        unsafe {
+            __android_log_write(prio, LOG_TAG.as_ptr().cast(), text.as_ptr());
+        }
+    }
+}
+
+struct LogcatWriter;
+
+impl io::Write for LogcatWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let prio = if trimmed.contains("ERROR") {
+                ANDROID_LOG_ERROR
+            } else if trimmed.contains("WARN") {
+                ANDROID_LOG_WARN
+            } else {
+                ANDROID_LOG_INFO
+            };
+            logcat_write(prio, trimmed);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogcatWriter {
+    type Writer = LogcatWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogcatWriter
+    }
+}
+
+fn init_android_logger() {
+    LOG_INIT.call_once(|| {
+        let layer = fmt::layer()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(LogcatWriter)
+            .with_filter(LevelFilter::INFO);
+        let _ = tracing_subscriber::registry().with(layer).try_init();
+    });
+}
+
+/// 持有 Arc<InnerPlayer> 并在 JNI 调用期间安全递增引用计数，防止与 nativeDestroy 并发引发 UAF
 struct AndroidPlayer {
     inner: Arc<Mutex<InnerPlayer>>,
+}
+
+/// 以不转移所有权的方式从原始指针借用 Arc<AndroidPlayer>
+unsafe fn retain_handle(handle: jlong) -> Option<Arc<AndroidPlayer>> {
+    if handle == 0 {
+        return None;
+    }
+    let ptr = handle as *const AndroidPlayer;
+    Arc::increment_strong_count(ptr);
+    Some(Arc::from_raw(ptr))
 }
 
 fn state_to_str(state: PlayerState) -> &'static str {
@@ -26,18 +108,53 @@ fn state_to_str(state: PlayerState) -> &'static str {
     }
 }
 
-unsafe fn from_handle<'a>(handle: jlong) -> Option<&'a AndroidPlayer> {
-    if handle == 0 {
-        None
-    } else {
-        Some(&*(handle as *const AndroidPlayer))
-    }
+fn format_error_chain(err: &anyhow::Error) -> String {
+    format!("{err:#}")
 }
 
-fn to_jstring(env: &JNIEnv, value: String) -> jstring {
-    env.new_string(value)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+/// 按音源期望采样率打开输出流，失败时回退到系统默认配置（如 48kHz），提升各 Android 机型兼容性
+fn open_output_with_fallback(
+    device_id: Option<&str>,
+    source_rate: u32,
+    source_bits: u32,
+    output_generation: u64,
+    failure_callback: output::OutputFailureCallback,
+    fft: Arc<crate::dsp::fft::FftAnalyzer>,
+) -> anyhow::Result<(
+    output::AudioOutput,
+    Arc<crate::decoder::buffer::Shared>,
+    Arc<PlaybackHandle>,
+)> {
+    let try_open = |rate: Option<u32>| -> anyhow::Result<_> {
+        let out = output::AudioOutput::new(
+            device_id,
+            rate,
+            Some(source_bits),
+            output_generation,
+            Arc::clone(&failure_callback),
+            None,
+        )?;
+        PlaybackHandle::prepare_with_buffer(out, Arc::clone(&fft), None)
+    };
+
+    match try_open(Some(source_rate)) {
+        Ok(res) => Ok(res),
+        Err(first_err) => {
+            warn!(
+                source_rate,
+                error = %format_error_chain(&first_err),
+                "按音源采样率打开 AAudio 输出失败，尝试回退到系统默认配置"
+            );
+            try_open(None).map_err(|fallback_err| {
+                anyhow::anyhow!(
+                    "打开音频输出失败（原采样率 {}Hz: {}；默认配置回退: {}）",
+                    source_rate,
+                    format_error_chain(&first_err),
+                    format_error_chain(&fallback_err)
+                )
+            })
+        }
+    }
 }
 
 fn load_source_blocking(
@@ -46,6 +163,13 @@ fn load_source_blocking(
     auto_play: bool,
     start_position: Option<f64>,
 ) -> anyhow::Result<serde_json::Value> {
+    info!(
+        source_len = source.len(),
+        remote = source.starts_with("http"),
+        auto_play,
+        start_position,
+        "开始加载音频源"
+    );
     let handle = HttpCancelHandle::new();
     let (
         old_threads,
@@ -92,15 +216,21 @@ fn load_source_blocking(
         }
         let rate = prepared.original_sample_rate();
         let bits = prepared.bits_per_sample();
-        let output = output::AudioOutput::new(
+        let (output, shared, playback) = open_output_with_fallback(
             device_id.as_deref(),
-            Some(rate),
-            Some(bits),
+            rate,
+            bits,
             output_generation,
             failure_callback,
-            None,
+            fft,
         )?;
-        let (output, shared, playback) = PlaybackHandle::prepare_with_buffer(output, fft, None)?;
+        info!(
+            output_rate = output.sample_rate(),
+            output_channels = output.channels(),
+            output_bits = output.bits(),
+            device = %output.device_name(),
+            "AAudio 输出流已打开"
+        );
         shared.set_normalization_enabled(normalization_enabled);
         if let Some(pos) = start_position {
             prepared.seek_start(pos)?;
@@ -135,6 +265,7 @@ fn load_source_blocking(
     {
         Ok(value) => value,
         Err(error) => {
+            error!(error = %format_error_chain(&error), "加载音频失败");
             let mut player = inner.lock();
             if player.is_load_token_current(token) {
                 player.clear_pending_load(token);
@@ -144,6 +275,8 @@ fn load_source_blocking(
         }
     };
 
+    let output_rate = output.sample_rate();
+    let output_channels = output.channels();
     let returned_meta = {
         let mut player = inner.lock();
         if player.is_load_token_current(token) {
@@ -179,76 +312,128 @@ fn load_source_blocking(
             "bitrate": meta.bit_rate,
             "codec": meta.codec,
             "coverPath": meta.cover,
+            "outputSampleRate": output_rate,
+            "outputChannels": output_channels,
         })),
         None => anyhow::bail!("load superseded"),
     }
 }
 
-/// 创建播放器实例并返回原生句柄指针
+/// 初始化 Android 运行时上下文（供 cpal AAudio 与 rustls-platform-verifier 使用）及 logcat 日志
+#[no_mangle]
+pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeInit<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    context: JObject<'local>,
+) {
+    init_android_logger();
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            ANDROID_CTX_INIT.call_once(|| {
+                if let Ok(vm) = env.get_java_vm() {
+                    if let Ok(global_ctx) = env.new_global_ref(&context) {
+                        let vm_ptr = vm.get_raw().cast();
+                        let ctx_ptr = global_ctx.as_raw().cast();
+                        unsafe {
+                            ndk_context::initialize_android_context(vm_ptr, ctx_ptr);
+                        }
+                        // Global 引用需在进程生命周期内保持有效，供后台线程随时通过 ndk_context 访问
+                        std::mem::forget(global_ctx);
+                        info!("ndk_context 已初始化");
+                    }
+                }
+                match rustls_platform_verifier::android::init_with_env(env, context) {
+                    Ok(()) => info!("rustls-platform-verifier 已初始化"),
+                    Err(err) => error!(error = %err, "初始化 rustls-platform-verifier 失败"),
+                }
+            });
+            Ok(())
+        })
+        .resolve::<LogErrorAndDefault>();
+}
+
+/// 创建播放器实例并返回 Arc 句柄指针
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeCreate(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
 ) -> jlong {
+    init_android_logger();
     match InnerPlayer::new() {
-        Ok(inner) => Box::into_raw(Box::new(AndroidPlayer {
-            inner: Arc::new(Mutex::new(inner)),
-        })) as jlong,
-        Err(_) => 0,
+        Ok(mut inner) => {
+            // 注册轻量事件回调，确保播放结束定时器正常启动并在 EOF 时自动暂停 AAudio 流
+            inner.set_event_callback(Arc::new(|event, _generation| match event {
+                PlayerEvent::Position { .. } | PlayerEvent::FftData { .. } => {}
+                PlayerEvent::Ended => info!("曲目播放结束"),
+                PlayerEvent::SourceError { reason, position } => {
+                    warn!(position, %reason, "播放期间输入异常")
+                }
+                PlayerEvent::OutputFailed => warn!("AAudio 输出流失败"),
+                PlayerEvent::OutputStalled => warn!("音频输出停滞"),
+                PlayerEvent::StateChanged { state } => info!(?state, "播放状态切换"),
+                other => info!(?other, "播放器事件"),
+            }));
+            inner.set_fft_enabled(true);
+            let player = Arc::new(AndroidPlayer {
+                inner: Arc::new(Mutex::new(inner)),
+            });
+            info!("AndroidPlayer 已创建");
+            Arc::into_raw(player) as jlong
+        }
+        Err(err) => {
+            error!(error = %format_error_chain(&err), "创建 InnerPlayer 失败");
+            0
+        }
     }
 }
 
-/// 销毁播放器实例并释放资源
+/// 释放播放器句柄并停止播放
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeDestroy(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
 ) {
     if handle != 0 {
-        unsafe {
-            let player = Box::from_raw(handle as *mut AndroidPlayer);
-            player.inner.lock().stop();
-        }
+        let player = unsafe { Arc::from_raw(handle as *const AndroidPlayer) };
+        player.inner.lock().stop();
+        info!("AndroidPlayer 已释放");
     }
 }
 
-/// 阻塞加载音频源，返回 JSON 格式的元信息或错误
+/// 阻塞加载音频源，返回 JSON 格式的元信息或完整错误链
 #[no_mangle]
-pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeLoad(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeLoad<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     handle: jlong,
-    source: JString,
+    source: JString<'local>,
     auto_play: jboolean,
-) -> jstring {
-    let Some(player) = (unsafe { from_handle(handle) }) else {
-        return to_jstring(&env, json!({ "ok": false, "error": "invalid handle" }).to_string());
-    };
-    let source: String = match env.get_string(&source) {
-        Ok(s) => s.into(),
-        Err(err) => {
-            return to_jstring(
-                &env,
-                json!({ "ok": false, "error": err.to_string() }).to_string(),
-            );
-        }
-    };
-    let payload = match load_source_blocking(&player.inner, &source, auto_play == JNI_TRUE, None) {
-        Ok(value) => value,
-        Err(err) => json!({ "ok": false, "error": err.to_string() }),
-    };
-    to_jstring(&env, payload.to_string())
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let Some(player) = (unsafe { retain_handle(handle) }) else {
+                return env.new_string(json!({ "ok": false, "error": "invalid handle" }).to_string());
+            };
+            let source_str = String::from(source.mutf8_chars(env)?);
+            let payload =
+                match load_source_blocking(&player.inner, &source_str, auto_play == JNI_TRUE, None) {
+                    Ok(value) => value,
+                    Err(err) => json!({ "ok": false, "error": format_error_chain(&err) }),
+                };
+            env.new_string(payload.to_string())
+        })
+        .resolve::<LogErrorAndDefault>()
 }
 
 /// 恢复播放，若处于停止状态则自动按当前位置重载
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativePlay(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
 ) -> jboolean {
-    let Some(player) = (unsafe { from_handle(handle) }) else {
+    let Some(player) = (unsafe { retain_handle(handle) }) else {
         return JNI_FALSE;
     };
     let (revival_source, position) = {
@@ -256,7 +441,10 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
         let pos = inner.position();
         match inner.play() {
             Ok(src) => (src, pos),
-            Err(_) => return JNI_FALSE,
+            Err(err) => {
+                error!(error = %format_error_chain(&err), "恢复播放失败");
+                return JNI_FALSE;
+            }
         }
     };
     if let Some(source) = revival_source {
@@ -272,11 +460,11 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
 /// 暂停播放
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativePause(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
 ) {
-    if let Some(player) = unsafe { from_handle(handle) } {
+    if let Some(player) = unsafe { retain_handle(handle) } {
         player.inner.lock().pause();
     }
 }
@@ -284,11 +472,11 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
 /// 停止播放
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeStop(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
 ) {
-    if let Some(player) = unsafe { from_handle(handle) } {
+    if let Some(player) = unsafe { retain_handle(handle) } {
         player.inner.lock().stop();
     }
 }
@@ -296,12 +484,12 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
 /// 跳转到指定播放位置（秒）
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSeek(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
     position: jdouble,
 ) -> jboolean {
-    let Some(player) = (unsafe { from_handle(handle) }) else {
+    let Some(player) = (unsafe { retain_handle(handle) }) else {
         return JNI_FALSE;
     };
     let take = player.inner.lock().take_for_async_seek();
@@ -344,7 +532,7 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
 
     let previous_format = (output.sample_rate(), output.channels());
     let Ok((output, shared, playback)) = PlaybackHandle::prepare(output, fft) else {
-        return JNI_FALSE;
+        return fallback_load(&player.inner);
     };
     let output_sample_rate = output.sample_rate();
     let output_channels = output.channels();
@@ -369,14 +557,14 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
     let Ok(decode_handle) =
         decoder::resume_decode(decoder_data, Arc::clone(&shared), equalizer, tempo)
     else {
-        return JNI_FALSE;
+        return fallback_load(&player.inner);
     };
 
-    match player
+    let committed = player
         .inner
         .lock()
-        .commit_seeked(token, position, shared, decode_handle, output, playback)
-    {
+        .commit_seeked(token, position, shared, decode_handle, output, playback);
+    match committed {
         Ok(true) => JNI_TRUE,
         _ => JNI_FALSE,
     }
@@ -385,75 +573,86 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
 /// 设置音量（0.0 ~ 1.0）
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetVolume(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
     volume: jfloat,
 ) {
-    if let Some(player) = unsafe { from_handle(handle) } {
+    if let Some(player) = unsafe { retain_handle(handle) } {
         player.inner.lock().set_volume(volume);
     }
 }
 
 /// 设置封面缓存目录
 #[no_mangle]
-pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetCoverCacheDir(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetCoverCacheDir<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     handle: jlong,
-    dir: JString,
+    dir: JString<'local>,
 ) {
-    if let Some(player) = unsafe { from_handle(handle) } {
-        if let Ok(path) = env.get_string(&dir) {
-            player.inner.lock().set_cover_cache_dir(path.into());
-        }
-    }
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            if let Some(player) = unsafe { retain_handle(handle) } {
+                let dir_str = String::from(dir.mutf8_chars(env)?);
+                player.inner.lock().set_cover_cache_dir(dir_str);
+            }
+            Ok(())
+        })
+        .resolve::<LogErrorAndDefault>();
 }
 
 /// 获取播放状态快照（JSON）
 #[no_mangle]
-pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeGetStatus(
-    env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeGetStatus<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     handle: jlong,
-) -> jstring {
-    let Some(player) = (unsafe { from_handle(handle) }) else {
-        return to_jstring(
-            &env,
-            json!({
-                "state": "idle",
-                "position": 0.0,
-                "duration": 0.0,
-                "volume": 1.0,
-                "isFinished": false,
-            })
-            .to_string(),
-        );
-    };
-    let inner = player.inner.lock();
-    let payload = json!({
-        "state": state_to_str(inner.state()),
-        "position": inner.position(),
-        "duration": inner.duration(),
-        "volume": inner.volume(),
-        "isFinished": inner.is_finished(),
-        "speed": inner.speed(),
-        "pitch": inner.pitch(),
-        "equalizerEnabled": inner.equalizer_enabled(),
-        "normalizationEnabled": inner.normalization_enabled(),
-    });
-    to_jstring(&env, payload.to_string())
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let Some(player) = (unsafe { retain_handle(handle) }) else {
+                return env.new_string(
+                    json!({
+                        "state": "idle",
+                        "position": 0.0,
+                        "duration": 0.0,
+                        "volume": 1.0,
+                        "isFinished": false,
+                    })
+                    .to_string(),
+                );
+            };
+            let inner = player.inner.lock();
+            let payload = json!({
+                "state": state_to_str(inner.state()),
+                "position": inner.position(),
+                "duration": inner.duration(),
+                "volume": inner.volume(),
+                "isFinished": inner.is_finished(),
+                "speed": inner.speed(),
+                "pitch": inner.pitch(),
+                "equalizerEnabled": inner.equalizer_enabled(),
+                "normalizationEnabled": inner.normalization_enabled(),
+            });
+            env.new_string(payload.to_string())
+        })
+        .resolve::<LogErrorAndDefault>()
 }
 
 /// 启用或禁用 10 段均衡器
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetEqualizerEnabled(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
     enabled: jboolean,
 ) {
-    if let Some(player) = unsafe { from_handle(handle) } {
+    if let Some(player) = unsafe { retain_handle(handle) } {
         player
             .inner
             .lock()
@@ -463,36 +662,40 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
 
 /// 设置 10 段均衡器增益（dB）
 #[no_mangle]
-pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetEqualizerBands(
-    env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetEqualizerBands<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     handle: jlong,
-    bands: JFloatArray,
+    bands: JFloatArray<'local>,
 ) {
-    let Some(player) = (unsafe { from_handle(handle) }) else {
-        return;
-    };
-    let Ok(len) = env.get_array_length(&bands) else {
-        return;
-    };
-    if len <= 0 {
-        return;
-    }
-    let mut buf = vec![0.0_f32; len as usize];
-    if env.get_float_array_region(&bands, 0, &mut buf).is_ok() {
-        player.inner.lock().set_equalizer_bands(&buf);
-    }
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let Some(player) = (unsafe { retain_handle(handle) }) else {
+                return Ok(());
+            };
+            let len = bands.len(env)?;
+            if len == 0 {
+                return Ok(());
+            }
+            let mut buf = vec![0.0_f32; len];
+            bands.get_region(env, 0, &mut buf)?;
+            player.inner.lock().set_equalizer_bands(&buf);
+            Ok(())
+        })
+        .resolve::<LogErrorAndDefault>();
 }
 
 /// 设置倍速（0.5 ~ 2.0）
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetSpeed(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
     speed: jfloat,
 ) {
-    if let Some(player) = unsafe { from_handle(handle) } {
+    if let Some(player) = unsafe { retain_handle(handle) } {
         player.inner.lock().set_speed(speed);
     }
 }
@@ -500,12 +703,12 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
 /// 设置升降调半音数
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetPitch(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
     semitones: jint,
 ) {
-    if let Some(player) = unsafe { from_handle(handle) } {
+    if let Some(player) = unsafe { retain_handle(handle) } {
         player.inner.lock().set_pitch(semitones.clamp(-12, 12) as i8);
     }
 }
@@ -513,12 +716,12 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
 /// 启用或禁用响度均衡
 #[no_mangle]
 pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetNormalizationEnabled(
-    _env: JNIEnv,
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
     enabled: jboolean,
 ) {
-    if let Some(player) = unsafe { from_handle(handle) } {
+    if let Some(player) = unsafe { retain_handle(handle) } {
         player
             .inner
             .lock()
@@ -526,27 +729,42 @@ pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_na
     }
 }
 
-/// 读取当前 FFT 频谱幅值（左声道与右声道平均值）
+/// 启用或禁用 FFT 频谱分析（后台时关闭以节省 CPU 与电量）
 #[no_mangle]
-pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeGetFft(
-    env: JNIEnv,
+pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeSetFftEnabled(
+    _unowned_env: EnvUnowned,
     _class: JClass,
     handle: jlong,
-) -> jni::sys::jfloatArray {
-    let Some(player) = (unsafe { from_handle(handle) }) else {
-        return std::ptr::null_mut();
-    };
-    let (left, right) = player.inner.lock().fft_data();
-    let len = left.len().min(right.len());
-    let mut merged = Vec::with_capacity(len);
-    for i in 0..len {
-        merged.push((left[i] + right[i]) * 0.5);
+    enabled: jboolean,
+) {
+    if let Some(player) = unsafe { retain_handle(handle) } {
+        player.inner.lock().set_fft_enabled(enabled == JNI_TRUE);
     }
-    let Ok(array) = env.new_float_array(merged.len() as i32) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_float_array_region(&array, 0, &merged).is_err() {
-        return std::ptr::null_mut();
-    }
-    array.into_raw()
+}
+
+/// 读取当前 FFT 频谱幅值（左声道与右声道平均值）
+#[no_mangle]
+pub extern "system" fn Java_top_imsyy_splayer_android_audio_NativeAudioEngine_nativeGetFft<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JFloatArray<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JFloatArray<'local>> {
+            let Some(player) = (unsafe { retain_handle(handle) }) else {
+                return env.new_float_array(0);
+            };
+            let (left, right) = player.inner.lock().fft_data();
+            let len = left.len().min(right.len());
+            let mut merged = Vec::with_capacity(len);
+            for i in 0..len {
+                merged.push((left[i] + right[i]) * 0.5);
+            }
+            let array = env.new_float_array(merged.len())?;
+            array.set_region(env, 0, &merged)?;
+            Ok(array)
+        })
+        .resolve::<LogErrorAndDefault>()
 }

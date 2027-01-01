@@ -16,8 +16,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.ViewGroup
+import android.webkit.MimeTypeMap
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
@@ -30,6 +32,8 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import top.imsyy.splayer.android.audio.TrackMetadata
 import top.imsyy.splayer.android.service.PlaybackService
 import top.imsyy.splayer.android.ui.SpectrumView
@@ -43,6 +47,8 @@ class MainActivity : AppCompatActivity() {
     private var serviceBound = false
     private val uiHandler = Handler(Looper.getMainLooper())
     private var isUserSeeking = false
+    private var isUiVisible = false
+    private var lastTempTrack: File? = null
 
     private lateinit var coverView: ImageView
     private lateinit var titleText: TextView
@@ -61,7 +67,10 @@ class MainActivity : AppCompatActivity() {
             val binder = service as PlaybackService.LocalBinder
             playbackService = binder.getService()
             serviceBound = true
-            startPolling()
+            playbackService?.setFftEnabled(isUiVisible)
+            if (isUiVisible) {
+                startPolling()
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -88,7 +97,7 @@ class MainActivity : AppCompatActivity() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             val svc = playbackService
-            if (svc != null) {
+            if (svc != null && isUiVisible) {
                 val snap = svc.getSnapshot()
                 if (!isUserSeeking && snap.duration > 0) {
                     val max = (snap.duration * 1000).toInt()
@@ -99,18 +108,42 @@ class MainActivity : AppCompatActivity() {
                 playPauseBtn.text = if (snap.isPlaying) "暂停" else "播放"
                 spectrumView.updateSpectrum(if (snap.isPlaying) svc.getFft() else null)
             }
-            uiHandler.postDelayed(this, 60L)
+            if (isUiVisible) {
+                uiHandler.postDelayed(this, 60L)
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
-        setContentView(buildUi())
+        val ui = buildUi()
+        ViewCompat.setOnApplyWindowInsetsListener(ui) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        setContentView(ui)
 
         val intent = Intent(this, PlaybackService::class.java)
         startService(intent)
         bindService(intent, connection, Context.BIND_AUTO_CREATE)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        isUiVisible = true
+        playbackService?.setFftEnabled(true)
+        if (playbackService != null) {
+            startPolling()
+        }
+    }
+
+    override fun onStop() {
+        isUiVisible = false
+        uiHandler.removeCallbacks(pollRunnable)
+        playbackService?.setFftEnabled(false)
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -147,7 +180,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         titleText.text = "正在加载…"
-        artistText.text = trimmed.takeLast(48)
+        artistText.text = trimmed.takeLast(64)
+        formatText.text = ""
         svc.load(trimmed, true) { meta ->
             runOnUiThread { applyMetadata(meta) }
         }
@@ -157,10 +191,12 @@ class MainActivity : AppCompatActivity() {
         if (!meta.ok) {
             titleText.text = "加载失败"
             artistText.text = meta.error ?: "未知错误"
+            artistText.setTextIsSelectable(true)
             formatText.text = ""
             Toast.makeText(this, meta.error ?: "加载失败", Toast.LENGTH_LONG).show()
             return
         }
+        artistText.setTextIsSelectable(false)
         titleText.text = meta.title.ifBlank { "未知曲目" }
         artistText.text = listOf(meta.artist, meta.album)
             .filter { it.isNotBlank() }
@@ -171,6 +207,7 @@ class MainActivity : AppCompatActivity() {
             if (meta.sampleRate > 0) append("  ·  ${meta.sampleRate} Hz")
             if (meta.bitsPerSample > 0) append("  ·  ${meta.bitsPerSample} bit")
             if (meta.channels > 0) append("  ·  ${meta.channels} ch")
+            if (meta.outputSampleRate > 0) append("  →  AAudio ${meta.outputSampleRate} Hz")
         }
         val coverPath = meta.coverPath
         if (coverPath != null && File(coverPath).exists()) {
@@ -180,13 +217,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveExtension(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx) ?: ""
+                        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+                        if (ext.isNotBlank() && ext.length <= 8) return ext
+                    }
+                }
+            }
+        val mime = contentResolver.getType(uri)
+        return MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "audio"
+    }
+
     private fun copyUriToCache(uri: Uri): File? {
         return try {
             val targetDir = File(cacheDir, "tracks").apply { mkdirs() }
-            val file = File(targetDir, "selected_${System.currentTimeMillis()}.audio")
+            // 清理上次复制的临时文件，避免缓存目录无限膨胀
+            lastTempTrack?.let { if (it.exists()) it.delete() }
+            val ext = resolveExtension(uri)
+            val file = File(targetDir, "current_${System.currentTimeMillis()}.$ext")
             contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(file).use { output -> input.copyTo(output) }
             } ?: return null
+            lastTempTrack = file
             file
         } catch (_: Exception) {
             null
@@ -209,10 +266,11 @@ class MainActivity : AppCompatActivity() {
     private fun buildUi(): ScrollView {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0E1015"))
+            clipToPadding = false
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(28), dp(20), dp(32))
+            setPadding(dp(20), dp(24), dp(20), dp(32))
         }
         scroll.addView(root)
 
@@ -348,6 +406,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#6B7280"))
             textSize = 13f
+            maxLines = 2
         }
         val sourceBtns = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

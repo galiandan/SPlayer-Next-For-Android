@@ -111,8 +111,15 @@ fn open_device_internal(
         }
         None => {
             let default = host.default_output_device().context("没有可用的输出设备")?;
-            let default_id = device_id_string(&default).context("读取默认输出设备 ID 失败")?;
-            find_device(&host, &default_id).context("解析默认输出设备端点失败")?
+            #[cfg(target_os = "android")]
+            {
+                default
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let default_id = device_id_string(&default).context("读取默认输出设备 ID 失败")?;
+                find_device(&host, &default_id).context("解析默认输出设备端点失败")?
+            }
         }
     };
     let default_config = device
