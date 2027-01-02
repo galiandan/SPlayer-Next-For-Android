@@ -1,0 +1,143 @@
+/* Namida 风格设计令牌（Lexend Deca 字体 + 暖灰炭底色 + 细腻描边玻璃卡片） */
+
+@font-face {
+  font-family: "LexendDeca";
+  src: url("./fonts/LexendDeca-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "LexendDeca";
+  src: url("./fonts/LexendDeca-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "LexendDeca";
+  src: url("./fonts/LexendDeca-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "LexendDeca";
+  src: url("./fonts/LexendDeca-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --md-bg: #151112;
+  --md-surface-solid: #151112;
+  --md-surface-lowest: #0f0c0d;
+  --md-surface-low: rgba(40, 32, 34, 0.72);
+  --md-surface: #211c1e;
+  --md-surface-high: rgba(54, 44, 46, 0.72);
+  --md-surface-highest: #3d3234;
+  --md-primary: #e0aeb3;
+  --md-primary-strong: #c98d93;
+  --md-primary-container: rgba(168, 108, 114, 0.26);
+  --md-on-primary: #1f1214;
+  --md-on-primary-container: #f2dfe1;
+  --md-secondary: #d5b9b4;
+  --md-secondary-container: rgba(120, 88, 84, 0.28);
+  --md-on-surface: #f0ecec;
+  --md-on-surface-variant: rgba(230, 222, 222, 0.66);
+  --md-on-surface-muted: rgba(218, 208, 208, 0.44);
+  --nm-icon: #d8c8ca;
+  --md-outline: rgba(255, 255, 255, 0.1);
+  --nm-border-soft: rgba(255, 255, 255, 0.06);
+  --nm-glow-1: rgba(150, 92, 98, 0.2);
+  --nm-glow-2: rgba(112, 76, 80, 0.11);
+  --nm-mini-bg: rgba(44, 34, 36, 0.88);
+  --nm-mini-play-bg: rgba(196, 134, 140, 0.26);
+  --nm-tab-bg: rgba(18, 14, 15, 0.94);
+
+  --ease-expressive: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-expressive-spring: cubic-bezier(0.32, 1.28, 0.64, 1);
+}
+
+/* Namida 极克制顶部暖色氛围光 */
+.nm-ambient-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 96% 42% at 22% -8%, var(--nm-glow-1) 0%, transparent 66%),
+    radial-gradient(ellipse 70% 34% at 88% 4%, var(--nm-glow-2) 0%, transparent 64%),
+    var(--md-bg);
+  transition: background 0.55s ease;
+}
+
+.am-shell.amoled .nm-ambient-layer {
+  background:
+    radial-gradient(ellipse 84% 34% at 50% -12%, var(--nm-glow-1) 0%, transparent 60%),
+    #000000;
+}
+
+/* Namida 通用吸顶返回栏：极简无框，仅轻微磨砂防文字重叠 */
+.m3-sticky-bar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  height: 50px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 -20px;
+  padding: 0 12px;
+  background: color-mix(in srgb, var(--md-surface-solid) 88%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+/* Namida 标志性描边快捷按钮 */
+.nm-outline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--md-outline);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--md-on-surface);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.nm-outline-btn:active {
+  background: rgba(255, 255, 255, 0.09);
+  transform: scale(0.95);
+}
+
+/* 正在播放柔和呼吸微光（仅 opacity） */
+@keyframes nm-breathe {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.78;
+  }
+}
+
+@keyframes m3-pill-pop {
+  0% {
+    transform: scaleX(0.5);
+    opacity: 0.4;
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}

@@ -162,11 +162,13 @@ const submitImport = (): void => {
 
 <template>
   <div class="ms-root">
-    <div class="am-nav-bar">
-      <button class="am-nav-back" @click="handleBack">
-        <MobileIcon name="back" :size="20" />
-        <span>{{ section === "home" ? "我的" : "设置" }}</span>
-      </button>
+    <div class="m3-sticky-bar am-nav-bar">
+      <div class="nm-settings-nav-left">
+        <button class="am-nav-back" title="返回" @click="handleBack">
+          <MobileIcon name="back" :size="21" />
+        </button>
+        <span class="nm-settings-nav-title">{{ section === "home" ? "设置" : "返回设置" }}</span>
+      </div>
     </div>
 
     <div class="am-push-stack">
@@ -175,103 +177,102 @@ const submitImport = (): void => {
         @before-leave="onBeforeNavLeave"
         @after-leave="onAfterNavLeave"
       >
-      <!-- ==================== 设置首页 ==================== -->
+      <!-- ==================== 设置首页（对齐 Namida settings.png） ==================== -->
       <div v-if="section === 'home'" key="home" class="ms-pane">
-        <h1 class="am-large-title sub">设置</h1>
-        <div class="am-group-label">界面与体验</div>
-        <div class="am-inset-group">
-          <button class="am-table-row btn" @click="goSection('appearance')">
-            <span class="ms-row-lead">
-              <span class="ms-icon-badge purple">
-                <MobileIcon name="palette" :size="16" />
-              </span>
-              <span class="am-table-label">外观与渲染</span>
-            </span>
-            <span class="am-row-right-val">
-              <span>{{ powerModeLabel }}</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+        <!-- 顶部 Bento 快捷操作网格 -->
+        <div class="nm-bento-grid">
+          <button class="nm-bento-wide" @click="emit('scan-local')">
+            <MobileIcon name="folder-plus" :size="21" class="nm-bento-ico" />
+            <span class="nm-bento-text">
+              <span class="nm-bento-title">扫描本地音乐</span>
+              <span class="nm-bento-sub">已收录 {{ libraryCount }} 首 · FLAC / MP3 / M4A</span>
             </span>
           </button>
-
-          <button class="am-table-row btn" @click="goSection('player')">
-            <span class="ms-row-lead">
-              <span class="ms-icon-badge pink">
-                <MobileIcon name="sliders" :size="16" />
-              </span>
-              <span class="am-table-label">播放与音频</span>
-            </span>
-            <span class="am-row-right-val">
-              <span>{{ fadeEnabled ? `${fadeDurationMs}ms 渐变` : "直切" }}</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-            </span>
+          <button class="nm-bento-sq" title="刷新缓存统计" @click="emit('refresh-cache')">
+            <MobileIcon name="refresh" :size="20" />
+          </button>
+          <button class="nm-bento-sq" title="导入音频" @click="emit('pick-audio')">
+            <MobileIcon name="plus" :size="21" />
           </button>
 
-          <button class="am-table-row btn last" @click="goSection('lyric')">
-            <span class="ms-row-lead">
-              <span class="ms-icon-badge blue">
-                <MobileIcon name="lyrics" :size="16" />
-              </span>
-              <span class="am-table-label">歌词显示与匹配</span>
+          <button class="nm-bento-wide" @click="emit('open-quality')">
+            <MobileIcon name="cloud" :size="21" class="nm-bento-ico" />
+            <span class="nm-bento-text">
+              <span class="nm-bento-title">{{ ncmLoggedIn ? ncmNickname || "NCM 已登录" : "登录 NCM 账号" }}</span>
+              <span class="nm-bento-sub">当前音质：{{ ncmQualityLabel }}</span>
             </span>
-            <span class="am-row-right-val">
-              <span>{{ lyricPrefLabel }}</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-            </span>
+          </button>
+          <button class="nm-bento-sq" title="均衡器与音效" @click="emit('open-dsp')">
+            <MobileIcon name="eq" :size="20" />
+          </button>
+          <button class="nm-bento-sq" title="歌词匹配" @click="emit('open-lyric-sheet')">
+            <MobileIcon name="lyrics" :size="20" />
           </button>
         </div>
 
-        <div class="am-group-label">音源与存储</div>
-        <div class="am-inset-group">
-          <button class="am-table-row btn" @click="goSection('platform')">
-            <span class="ms-row-lead">
-              <span class="ms-icon-badge red">
-                <MobileIcon name="cloud" :size="16" />
-              </span>
-              <span class="am-table-label">在线平台与音质</span>
+        <!-- 无框通透设置项列表 -->
+        <div class="nm-settings-list">
+          <button class="nm-settings-row" @click="goSection('appearance')">
+            <MobileIcon name="palette" :size="23" class="nm-row-ico" />
+            <span class="nm-row-body">
+              <span class="nm-row-title">外观与主题</span>
+              <span class="nm-row-sub">动态封面取色 · AMOLED · {{ powerModeLabel }}模式</span>
             </span>
-            <span class="am-row-right-val">
-              <span>{{ ncmQualityLabel }}</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-            </span>
+            <MobileIcon name="chevron-right" :size="18" class="am-chevron" />
           </button>
 
-          <button class="am-table-row btn last" @click="goSection('storage')">
-            <span class="ms-row-lead">
-              <span class="ms-icon-badge orange">
-                <MobileIcon name="database" :size="16" />
+          <button class="nm-settings-row" @click="goSection('player')">
+            <MobileIcon name="sliders" :size="23" class="nm-row-ico" />
+            <span class="nm-row-body">
+              <span class="nm-row-title">播放与音频</span>
+              <span class="nm-row-sub">
+                {{ fadeEnabled ? `${fadeDurationMs}ms 淡入淡出` : "直切" }} · Rust AAudio 内核
               </span>
-              <span class="am-table-label">本地资料库与缓存</span>
             </span>
-            <span class="am-row-right-val">
-              <span>{{ totalCacheText }}</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-            </span>
+            <MobileIcon name="chevron-right" :size="18" class="am-chevron" />
           </button>
-        </div>
 
-        <div class="am-group-label">信息</div>
-        <div class="am-inset-group">
-          <button class="am-table-row btn last" @click="goSection('about')">
-            <span class="ms-row-lead">
-              <span class="ms-icon-badge gray">
-                <MobileIcon name="info" :size="16" />
-              </span>
-              <span class="am-table-label">关于 SPlayer Next</span>
+          <button class="nm-settings-row" @click="goSection('lyric')">
+            <MobileIcon name="lyrics" :size="23" class="nm-row-ico" />
+            <span class="nm-row-body">
+              <span class="nm-row-title">歌词显示与匹配</span>
+              <span class="nm-row-sub">景深模糊 · 繁简转换 · 默认源：{{ lyricPrefLabel }}</span>
             </span>
-            <span class="am-row-right-val">
-              <span>v{{ appInfo?.versionName || "0.2.2-alpha" }}</span>
-              <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
+            <MobileIcon name="chevron-right" :size="18" class="am-chevron" />
+          </button>
+
+          <button class="nm-settings-row" @click="goSection('platform')">
+            <MobileIcon name="cloud" :size="23" class="nm-row-ico" />
+            <span class="nm-row-body">
+              <span class="nm-row-title">在线平台与音质</span>
+              <span class="nm-row-sub">NCM 音质回显、自动降级与试听策略</span>
             </span>
+            <MobileIcon name="chevron-right" :size="18" class="am-chevron" />
+          </button>
+
+          <button class="nm-settings-row" @click="goSection('storage')">
+            <MobileIcon name="database" :size="23" class="nm-row-ico" />
+            <span class="nm-row-body">
+              <span class="nm-row-title">本地资料库与缓存</span>
+              <span class="nm-row-sub">当前占用 {{ totalCacheText }} · 上限与淘汰策略</span>
+            </span>
+            <MobileIcon name="chevron-right" :size="18" class="am-chevron" />
+          </button>
+
+          <button class="nm-settings-row" @click="goSection('about')">
+            <MobileIcon name="info" :size="23" class="nm-row-ico" />
+            <span class="nm-row-body">
+              <span class="nm-row-title">关于 SPlayer Next</span>
+              <span class="nm-row-sub">v{{ appInfo?.versionName || "0.3.0-alpha" }} · 引擎与设备信息</span>
+            </span>
+            <MobileIcon name="chevron-right" :size="18" class="am-chevron" />
           </button>
         </div>
-        <p class="am-group-footer">
-          设置结构对齐 SPlayer-Next 桌面版，所有开关已直连 Rust 音频引擎或原生服务
-        </p>
       </div>
 
       <!-- ==================== 外观与渲染 ==================== -->
       <div v-else-if="section === 'appearance'" key="appearance" class="ms-pane">
-        <h1 class="am-large-title sub">外观与渲染</h1>
+        <h1 class="am-large-title sub">外观与主题</h1>
         <div class="am-group-label">渲染与功耗</div>
         <div class="am-inset-group">
           <div class="am-group-pad">
@@ -319,26 +320,39 @@ const submitImport = (): void => {
           </div>
           <div class="am-table-row" @click="emit('toggle-spectrum')">
             <span class="am-table-label">底部频谱可视化</span>
-            <span class="ios-switch" :class="{ on: prefs.showSpectrum }" />
+            <span class="ios-switch" role="switch" :aria-checked="prefs.showSpectrum" :class="{ on: prefs.showSpectrum }" />
           </div>
           <div
             class="am-table-row"
             @click="emit('patch-pref', 'reduceMotion', !prefs.reduceMotion)"
           >
             <span class="am-table-label">减少动态效果</span>
-            <span class="ios-switch" :class="{ on: prefs.reduceMotion }" />
+            <span class="ios-switch" role="switch" :aria-checked="prefs.reduceMotion" :class="{ on: prefs.reduceMotion }" />
+          </div>
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'dynamicTheme', !prefs.dynamicTheme)"
+          >
+            <span class="am-table-label">动态封面主题取色</span>
+            <span class="ios-switch" role="switch" :aria-checked="prefs.dynamicTheme" :class="{ on: prefs.dynamicTheme }" />
+          </div>
+          <div
+            class="am-table-row"
+            @click="emit('patch-pref', 'amoledBlack', !prefs.amoledBlack)"
+          >
+            <span class="am-table-label">AMOLED 纯黑底色</span>
+            <span class="ios-switch" role="switch" :aria-checked="prefs.amoledBlack" :class="{ on: prefs.amoledBlack }" />
           </div>
           <div
             class="am-table-row last"
             @click="emit('patch-pref', 'hapticEnabled', !prefs.hapticEnabled)"
           >
             <span class="am-table-label">触感震动反馈</span>
-            <span class="ios-switch" :class="{ on: prefs.hapticEnabled }" />
+            <span class="ios-switch" role="switch" :aria-checked="prefs.hapticEnabled" :class="{ on: prefs.hapticEnabled }" />
           </div>
         </div>
         <p class="am-group-footer">
-          省电模式停用动态背景与 FFT
-          频谱分析，显著降低发热与耗电；动态背景引擎在均衡与流畅模式下生效
+          动态取色跟随当前封面主色低饱和染色，省电模式停用动态背景与 FFT 频谱分析
         </p>
 
         <div class="am-group-label">布局与显示</div>
@@ -1088,8 +1102,8 @@ const submitImport = (): void => {
           </div>
           <div class="ms-about-name">SPlayer Next</div>
           <div class="ms-about-ver">
-            Android 移植版 v{{ appInfo?.versionName || "0.2.2-alpha" }} （Build
-            {{ appInfo?.versionCode ?? 4 }}）
+            Android 移植版 v{{ appInfo?.versionName || "0.3.0-alpha" }} （Build
+            {{ appInfo?.versionCode ?? 5 }}）
           </div>
         </div>
 
@@ -1136,7 +1150,7 @@ const submitImport = (): void => {
 .ms-root {
   display: flex;
   flex-direction: column;
-  padding-bottom: 16px;
+  padding-bottom: 108px;
 }
 
 .ms-pane {
@@ -1145,321 +1159,405 @@ const submitImport = (): void => {
 }
 
 .am-nav-bar {
-  height: 44px;
+  height: 50px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-left: -8px;
+}
+
+.nm-settings-nav-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .am-nav-back {
+  width: 38px;
+  height: 38px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--nm-icon);
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  border: none;
-  background: transparent;
-  color: var(--am-red, #fa2d48);
-  font-size: 17px;
-  font-weight: 400;
-  padding: 6px 4px;
+  justify-content: center;
 }
 
+.nm-settings-nav-title {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--md-on-surface);
+}
+
+/* ==================== Namida settings.png Bento 快捷网格 ==================== */
+.nm-bento-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 48px 48px;
+  gap: 8px;
+  margin: 8px 0 18px;
+}
+
+.nm-bento-wide {
+  min-height: 56px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.16);
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  text-align: left;
+  min-width: 0;
+}
+
+.nm-bento-ico {
+  color: var(--nm-icon);
+  flex-shrink: 0;
+}
+
+.nm-bento-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.nm-bento-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--md-on-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nm-bento-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--md-on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nm-bento-sq {
+  width: 48px;
+  height: 100%;
+  min-height: 56px;
+  border-radius: 13px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.16);
+  color: var(--nm-icon);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ==================== 无框通透设置项列表 ==================== */
+.nm-settings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nm-settings-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 4px;
+  border: none;
+  border-radius: 14px;
+  background: transparent;
+  text-align: left;
+}
+
+.nm-settings-row:active {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.nm-row-ico {
+  color: var(--nm-icon);
+  flex-shrink: 0;
+}
+
+.nm-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nm-row-title {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--md-on-surface);
+}
+
+.nm-row-sub {
+  font-size: 12.5px;
+  color: var(--md-on-surface-variant);
+  line-height: 1.35;
+}
+
+/* ==================== 二级设置页 ==================== */
 .am-large-title {
-  margin: 0 0 14px;
-  font-size: 32px;
-  font-weight: 700;
-  letter-spacing: -0.025em;
-  line-height: 1.12;
-  color: #ffffff;
+  margin: 4px 0 10px;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+  color: var(--md-on-surface);
 }
 
 .am-large-title.sub {
-  margin-top: 2px;
+  margin-top: 6px;
 }
 
 .am-group-label {
-  margin: 20px 0 8px 14px;
-  font-size: 13px;
-  color: var(--am-label-2, rgba(235, 235, 245, 0.6));
+  margin: 20px 0 6px 2px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--md-primary);
   letter-spacing: 0.02em;
 }
 
 .am-group-footer {
-  margin: 8px 14px 0;
+  margin: 8px 4px 0;
   font-size: 12px;
-  line-height: 1.45;
-  color: var(--am-label-2, rgba(235, 235, 245, 0.55));
+  line-height: 1.5;
+  color: var(--md-on-surface-muted);
 }
 
 .am-inset-group {
-  border-radius: 12px;
-  background: var(--am-surface, #1c1c1e);
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
   overflow: hidden;
 }
 
 .am-group-pad {
   padding: 12px 14px;
-  border-bottom: 0.5px solid var(--am-sep, rgba(255, 255, 255, 0.1));
+  border-bottom: 1px solid var(--nm-border-soft);
 }
 
 .am-group-pad:last-child {
   border-bottom: none;
 }
 
+.border-top {
+  border-top: none;
+}
+
 .am-table-row {
   width: 100%;
-  min-height: 48px;
-  padding: 10px 16px;
+  min-height: 50px;
+  padding: 10px 14px;
   border: none;
+  border-bottom: 1px solid var(--nm-border-soft);
   background: transparent;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   text-align: left;
   position: relative;
 }
 
-.am-table-row:not(.last)::after {
-  content: "";
-  position: absolute;
-  left: 16px;
-  right: 0;
-  bottom: 0;
-  height: 0.5px;
-  background: var(--am-sep, rgba(255, 255, 255, 0.1));
+.am-table-row.last,
+.am-table-row:last-child {
+  border-bottom: none;
 }
 
 .am-table-row.btn:active {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .am-table-label {
-  font-size: 16px;
-  font-weight: 400;
-  color: #ffffff;
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--md-on-surface);
 }
 
 .am-table-label.red {
-  color: var(--am-red, #fa2d48);
+  color: var(--md-primary);
+}
+
+.am-table-label.muted {
+  color: var(--md-on-surface-variant);
 }
 
 .am-row-right-val {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 15px;
-  color: var(--am-label-2, rgba(235, 235, 245, 0.55));
+  font-size: 13.5px;
+  color: var(--md-on-surface-variant);
   flex-shrink: 0;
 }
 
 .am-chevron {
-  color: rgba(235, 235, 245, 0.35);
+  color: var(--md-on-surface-muted);
   flex-shrink: 0;
 }
 
 .am-segmented {
   display: flex;
-  padding: 2px;
-  border-radius: 9px;
-  background: #2c2c2e;
+  padding: 3px;
+  gap: 3px;
+  border-radius: 11px;
+  border: 1px solid var(--nm-border-soft);
+  background: rgba(0, 0, 0, 0.2);
 }
 
 .am-seg-item {
   flex: 1;
-  height: 30px;
+  height: 32px;
   border: none;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
-  color: rgba(235, 235, 245, 0.65);
-  font-size: 13px;
+  color: var(--md-on-surface-variant);
+  font-size: 12.5px;
   font-weight: 500;
-  transition:
-    background 0.16s ease,
-    color 0.16s ease;
 }
 
 .am-seg-item.active {
-  background: #636366;
-  color: #ffffff;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
   font-weight: 600;
 }
 
+/* Namida 风格克制小巧胶囊开关 */
 .ios-switch {
-  width: 51px;
-  height: 31px;
+  width: 44px;
+  height: 24px;
   border-radius: 999px;
-  background: rgba(120, 120, 128, 0.36);
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   position: relative;
-  transition: background 0.2s ease;
+  transition: background 180ms ease, border-color 180ms ease;
   flex-shrink: 0;
 }
 
 .ios-switch::after {
   content: "";
   position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 27px;
-  height: 27px;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
   border-radius: 999px;
-  background: #ffffff;
-  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25);
-  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  background: rgba(255, 255, 255, 0.72);
+  transition:
+    transform 210ms var(--ease-expressive, cubic-bezier(0.22, 1, 0.36, 1)),
+    background 180ms ease;
 }
 
 .ios-switch.on {
-  background: #34c759;
+  background: var(--md-primary-container);
+  border-color: var(--md-primary);
 }
 
 .ios-switch.on::after {
+  background: var(--md-primary);
   transform: translateX(20px);
 }
 
 .am-preset-pill {
   min-width: 52px;
-  height: 32px;
+  height: 31px;
   padding: 0 12px;
-  border: none;
-  border-radius: 8px;
-  background: var(--am-surface-2, #2c2c2e);
-  color: #ffffff;
-  font-size: 13px;
+  border: 1px solid var(--nm-border-soft);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--md-on-surface-variant);
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
 }
 
 .am-slider-row {
-  padding: 12px 16px;
-  position: relative;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--nm-border-soft);
 }
 
-.am-slider-row:not(.last)::after {
-  content: "";
-  position: absolute;
-  left: 16px;
-  right: 0;
-  bottom: 0;
-  height: 0.5px;
-  background: var(--am-sep, rgba(255, 255, 255, 0.1));
+.am-slider-row.last,
+.am-slider-row:last-child {
+  border-bottom: none;
 }
 
 .am-slider-head {
   display: flex;
   justify-content: space-between;
-  font-size: 15px;
-  color: #ffffff;
-  margin-bottom: 6px;
+  font-size: 14px;
+  color: var(--md-on-surface);
+  margin-bottom: 8px;
 }
 
 .am-slider-val {
-  color: rgba(235, 235, 245, 0.6);
+  color: var(--md-primary);
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
 .ios-range {
   width: 100%;
-  accent-color: #fa2d48;
+  accent-color: var(--md-primary);
 }
 
 .am-textarea {
   width: 100%;
   box-sizing: border-box;
-  border-radius: 10px;
-  border: 0.5px solid rgba(255, 255, 255, 0.14);
-  background: #2c2c2e;
-  color: #ffffff;
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: rgba(0, 0, 0, 0.24);
+  color: var(--md-on-surface);
   font-size: 13px;
   padding: 10px 12px;
   resize: none;
   outline: none;
 }
 
+.am-textarea.compact {
+  min-height: 78px;
+  margin-bottom: 10px;
+}
+
 .am-primary-btn {
   height: 40px;
-  border: none;
-  border-radius: 10px;
-  background: #fa2d48;
-  color: #ffffff;
-  font-size: 15px;
+  border: 1px solid var(--md-primary);
+  border-radius: 12px;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-size: 14px;
   font-weight: 600;
 }
 
-.stage-fade-enter-active,
-.stage-fade-leave-active {
-  transition:
-    opacity 0.16s ease,
-    transform 0.16s ease;
-}
-
-.stage-fade-enter-from,
-.stage-fade-leave-to {
-  opacity: 0;
-  transform: translateY(4px);
-}
-
-.ms-row-lead {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.ms-icon-badge {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #ffffff;
-  flex-shrink: 0;
-}
-
-.ms-icon-badge.purple {
-  background: linear-gradient(145deg, #af52de, #7b2cbf);
-}
-
-.ms-icon-badge.pink {
-  background: linear-gradient(145deg, #ff375f, #d61f45);
-}
-
-.ms-icon-badge.blue {
-  background: linear-gradient(145deg, #0a84ff, #005ecb);
-}
-
-.ms-icon-badge.red {
-  background: linear-gradient(145deg, #fa2d48, #c41630);
-}
-
-.ms-icon-badge.orange {
-  background: linear-gradient(145deg, #ff9f0a, #d97706);
-}
-
-.ms-icon-badge.gray {
-  background: linear-gradient(145deg, #636366, #48484a);
-}
-
-.border-top {
-  border-top: 0.5px solid rgba(255, 255, 255, 0.1);
+.am-primary-btn.full {
+  width: 100%;
 }
 
 .ms-sub-caption {
-  font-size: 13px;
-  color: rgba(235, 235, 245, 0.6);
+  font-size: 12.5px;
+  color: var(--md-on-surface-variant);
   margin-bottom: 8px;
 }
 
 .ms-chip-grid {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 7px;
 }
 
 .ms-chip-grid .am-preset-pill.active {
-  background: #fa2d48;
-  color: #ffffff;
-  border-color: transparent;
+  background: var(--md-primary-container);
+  border-color: var(--md-primary);
+  color: var(--md-on-primary-container);
 }
 
 .ms-cache-text {
@@ -1470,51 +1568,42 @@ const submitImport = (): void => {
 }
 
 .ms-cache-sub {
-  font-size: 12px;
-  color: rgba(235, 235, 245, 0.55);
+  font-size: 11.5px;
+  color: var(--md-on-surface-variant);
   font-variant-numeric: tabular-nums;
 }
 
 .ms-mini-action {
   padding: 5px 12px;
-  border-radius: 999px;
-  border: 0;
-  background: rgba(250, 45, 72, 0.16);
-  color: #ff6b80;
+  border-radius: 10px;
+  border: 1px solid var(--nm-border-soft);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--md-primary);
   font-size: 12px;
   font-weight: 600;
   flex-shrink: 0;
 }
 
 .ms-right-muted {
-  font-size: 14px;
-  color: rgba(235, 235, 245, 0.55);
+  font-size: 13px;
+  color: var(--md-on-surface-variant);
   text-align: right;
 }
 
 .ms-right-muted.ok {
-  color: #30d158;
-}
-
-.am-table-label.muted {
-  color: rgba(235, 235, 245, 0.65);
-}
-
-.am-textarea.compact {
-  min-height: 76px;
-  margin-bottom: 10px;
-}
-
-.am-primary-btn.full {
-  width: 100%;
+  color: #9be4b0;
 }
 
 .ms-about-hero {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 20px 16px 12px;
+  padding: 24px 16px 20px;
+  border-radius: 16px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
   gap: 6px;
+  margin-top: 6px;
 }
 
 .ms-about-logo {
@@ -1525,22 +1614,35 @@ const submitImport = (): void => {
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32);
   margin-bottom: 6px;
 }
 
 .ms-about-name {
-  font-size: 21px;
-  font-weight: 700;
-  letter-spacing: -0.3px;
-  color: #ffffff;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--md-on-surface);
 }
 
 .ms-about-ver {
-  font-size: 13px;
-  color: rgba(235, 235, 245, 0.6);
+  font-size: 12.5px;
+  color: var(--md-on-surface-variant);
 }
 
+.stage-fade-enter-active,
+.stage-fade-leave-active {
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.stage-fade-enter-from,
+.stage-fade-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+.nm-bento-wide,
+.nm-bento-sq,
+.nm-settings-row,
 .am-nav-back,
 .am-table-row.btn,
 .am-seg-item,
@@ -1548,35 +1650,21 @@ const submitImport = (): void => {
 .ms-mini-action,
 .am-primary-btn {
   transition:
-    transform var(--dur-press-out, 180ms) var(--ease-spring-out, cubic-bezier(0.22, 1, 0.36, 1)),
-    background 140ms ease,
-    opacity 140ms ease;
+    transform 150ms var(--ease-expressive, cubic-bezier(0.22, 1, 0.36, 1)),
+    background 140ms ease;
 }
 
-.am-nav-back:active {
-  transition-duration: var(--dur-press-in, 75ms);
-  transform: scale(0.92);
-  opacity: 0.78;
-}
-
-.am-table-row.btn:active {
-  transition-duration: var(--dur-press-in, 75ms);
-  transform: scale(0.99);
-}
-
-.am-table-row:active .ios-switch::after {
-  width: 31px;
-}
-
-.am-table-row:active .ios-switch.on::after {
-  transform: translateX(16px);
-}
-
+.nm-bento-wide:active,
+.nm-bento-sq:active,
 .am-seg-item:active,
 .am-preset-pill:active,
 .ms-mini-action:active,
 .am-primary-btn:active {
-  transition-duration: var(--dur-press-in, 75ms);
   transform: scale(0.95);
+}
+
+.nm-settings-row:active,
+.am-table-row.btn:active {
+  transform: scale(0.99);
 }
 </style>

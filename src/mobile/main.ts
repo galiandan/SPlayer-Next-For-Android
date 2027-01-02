@@ -1,4 +1,5 @@
 import "virtual:uno.css";
+import "./expressive.css";
 import piniaPersistedstate from "pinia-plugin-persistedstate";
 import i18n from "@/i18n";
 import { installAndroidApiShim } from "./androidBridge";

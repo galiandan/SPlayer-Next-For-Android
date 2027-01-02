@@ -50,6 +50,12 @@ import {
 } from "./platformApi";
 import "./motion.css";
 import { convertLyricLinesCjk } from "./cjkConvert";
+import {
+  buildPaletteFromHue,
+  extractCoverHue,
+  getDefaultPalette,
+  paletteToCssVars,
+} from "./themePalette";
 import MobileDownloadsView from "./MobileDownloadsView.vue";
 import MobileIcon from "./MobileIcon.vue";
 import MobileSettings from "./MobileSettings.vue";
@@ -75,7 +81,8 @@ type DrawerKind =
   | "more"
   | "cookie"
   | "quality"
-  | "addToPlaylist";
+  | "addToPlaylist"
+  | "trackMenu";
 
 const NCM_QUALITY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
   { key: "standard", label: "标准", desc: "128 kbps · 省流量" },
@@ -87,16 +94,21 @@ const NCM_QUALITY_OPTIONS: Array<{ key: string; label: string; desc: string }> =
 ];
 
 const LIBRARY_CACHE_KEY = "splayer_mobile_library_v1";
+const SEARCH_HISTORY_KEY = "splayer_mobile_search_history_v1";
 
-const BROWSE_CATEGORIES: Array<{ label: string; keyword: string; gradient: string }> = [
-  { label: "华语流行", keyword: "华语流行", gradient: "linear-gradient(135deg, #fa2d48 0%, #9b1634 100%)" },
-  { label: "欧美热歌", keyword: "欧美流行", gradient: "linear-gradient(135deg, #5856d6 0%, #242168 100%)" },
-  { label: "日韩精选", keyword: "J-POP", gradient: "linear-gradient(135deg, #ff6b6b 0%, #c43d6b 100%)" },
-  { label: "轻音乐", keyword: "纯音乐 轻音乐", gradient: "linear-gradient(135deg, #32ade6 0%, #155389 100%)" },
-  { label: "摇滚现场", keyword: "摇滚", gradient: "linear-gradient(135deg, #ff9500 0%, #a43700 100%)" },
-  { label: "电子舞曲", keyword: "电子音乐", gradient: "linear-gradient(135deg, #30d158 0%, #0d6931 100%)" },
-  { label: "治愈民谣", keyword: "民谣", gradient: "linear-gradient(135deg, #bf5af2 0%, #582089 100%)" },
-  { label: "ACG 原声", keyword: "动漫原声", gradient: "linear-gradient(135deg, #ff375f 0%, #5e24b2 100%)" },
+const BROWSE_CATEGORIES: Array<{
+  label: string;
+  keyword: string;
+  icon: "music" | "disc" | "sparkles" | "heart-outline" | "eq" | "grid" | "playlist" | "cloud";
+}> = [
+  { label: "华语流行", keyword: "华语流行", icon: "music" },
+  { label: "欧美热歌", keyword: "欧美流行", icon: "cloud" },
+  { label: "日韩精选", keyword: "J-POP", icon: "sparkles" },
+  { label: "轻音乐", keyword: "纯音乐 轻音乐", icon: "heart-outline" },
+  { label: "摇滚现场", keyword: "摇滚", icon: "eq" },
+  { label: "电子舞曲", keyword: "电子音乐", icon: "disc" },
+  { label: "治愈民谣", keyword: "民谣", icon: "playlist" },
+  { label: "ACG 原声", keyword: "动漫原声", icon: "grid" },
 ];
 
 const settings = useSettingsStore();
@@ -105,11 +117,22 @@ const settings = useSettingsStore();
 const safeTop = ref(0);
 const safeBottom = ref(0);
 
-// 顶层导航与全屏播放器状态
-const activeTab = ref<TabKey>("library");
+// 顶层导航与全屏播放器状态（默认打开 Namida 首页）
+const activeTab = ref<TabKey>("discover");
 const playerExpanded = ref(false);
 const playerCenterMode = ref<"lyric" | "cover">("cover");
 const activeDrawer = ref<DrawerKind>("none");
+const navDrawerOpen = ref(false);
+const trackMenuItem = ref<MobileQueueItem | null>(null);
+const trackMenuList = ref<MobileQueueItem[]>([]);
+const trackMenuIndex = ref(0);
+const searchHistory = ref<string[]>([]);
+try {
+  const rawHist = localStorage.getItem(SEARCH_HISTORY_KEY);
+  if (rawHist) searchHistory.value = JSON.parse(rawHist) as string[];
+} catch {
+  searchHistory.value = [];
+}
 
 // 权限与本地曲库（复用 Rust scanner.rs）
 const hasAudioPermission = ref(false);
@@ -172,6 +195,52 @@ const syncPrefsToSettingsStore = (): void => {
   settings.lyric.amllResetLineTimestamps = p.amllResetLineTimestamps;
 };
 syncPrefsToSettingsStore();
+
+// 动态封面 Monet 色板（融合 Namida 氛围光与 PixelPlayer Expressive 色阶）
+const activeCoverHue = ref<number | null>(null);
+const discoverFilter = ref<"all" | "picks" | "hot">("all");
+let hueTaskSeq = 0;
+
+const activePalette = computed(() => {
+  const amoled = mobilePrefs.value.amoledBlack;
+  if (!mobilePrefs.value.dynamicTheme || activeCoverHue.value === null) {
+    return getDefaultPalette(amoled);
+  }
+  return buildPaletteFromHue(activeCoverHue.value, amoled);
+});
+
+const shellPaletteStyle = computed(() => paletteToCssVars(activePalette.value));
+
+watch(
+  activePalette,
+  (pal) => {
+    document.documentElement.style.setProperty("--md-surface-solid", pal.surfaceSolid);
+    document.documentElement.style.background = pal.surfaceSolid;
+    document.body.style.background = pal.surfaceSolid;
+  },
+  { immediate: true },
+);
+
+watch(
+  [coverUrl, title, rawArtist, () => mobilePrefs.value.dynamicTheme],
+  async ([nextCover, nextTitle, nextArtist, enabled]) => {
+    const seq = ++hueTaskSeq;
+    if (!enabled) {
+      activeCoverHue.value = null;
+      return;
+    }
+    if (!nextCover && (!nextTitle || nextTitle === "未在播放")) {
+      activeCoverHue.value = null;
+      return;
+    }
+    const seed = `${nextTitle || ""}|${nextArtist || ""}|${nextCover || ""}`;
+    const hue = await extractCoverHue(nextCover || "", seed);
+    if (seq === hueTaskSeq) {
+      activeCoverHue.value = hue;
+    }
+  },
+  { immediate: true },
+);
 
 // 原生轻量触感震动反馈
 const triggerHaptic = (kind: "tick" | "tap" | "confirm" = "tick"): void => {
@@ -1704,6 +1773,96 @@ const enqueueTrack = (item: MobileQueueItem): void => {
   showToast(`已添加到待播清单`);
 };
 
+/** 打开 Namida 风格曲目操作面板 */
+const openTrackMenu = (item: MobileQueueItem, list: MobileQueueItem[] = [], index = 0): void => {
+  triggerHaptic("tick");
+  trackMenuItem.value = item;
+  trackMenuList.value = list.length > 0 ? list : [item];
+  trackMenuIndex.value = index;
+  activeDrawer.value = "trackMenu";
+};
+
+/** 从 Namida 左侧抽屉快速跳转页面 */
+const navigateFromDrawer = (
+  target:
+    | "home"
+    | "songs"
+    | "albums"
+    | "artists"
+    | "folders"
+    | "favorites"
+    | "stats"
+    | "downloads"
+    | "queue"
+    | "settings",
+): void => {
+  triggerHaptic("tick");
+  navDrawerOpen.value = false;
+  if (target === "home") {
+    switchTab("discover");
+    activePlaylist.value = null;
+    return;
+  }
+  if (target === "queue") {
+    activeDrawer.value = "queue";
+    return;
+  }
+  if (target === "songs" || target === "albums" || target === "artists" || target === "folders") {
+    switchTab("library");
+    openLibraryCategory(target);
+    return;
+  }
+  switchTab("account");
+  if (target === "favorites") {
+    openLocalFavorites();
+  } else if (target === "stats") {
+    openStatsView("recent");
+  } else if (target === "downloads") {
+    openDownloadsView();
+  } else if (target === "settings") {
+    settingsSection.value = "home";
+    showSettingsPage.value = true;
+    refreshCacheStats();
+  }
+};
+
+/** Namida 侧栏底部 3 档主题速切：动态 / 暖炭 / 纯黑 */
+const setNamidaThemeMode = (mode: "dynamic" | "warm" | "amoled"): void => {
+  triggerHaptic("tap");
+  if (mode === "dynamic") {
+    patchMobilePref("dynamicTheme", true);
+    patchMobilePref("amoledBlack", false);
+  } else if (mode === "warm") {
+    patchMobilePref("dynamicTheme", false);
+    patchMobilePref("amoledBlack", false);
+  } else {
+    patchMobilePref("dynamicTheme", true);
+    patchMobilePref("amoledBlack", true);
+  }
+};
+
+/** 记录搜索历史（最多保留 10 条） */
+const recordSearchHistory = (kw: string): void => {
+  const clean = kw.trim();
+  if (!clean) return;
+  const next = [clean, ...searchHistory.value.filter((item) => item !== clean)].slice(0, 10);
+  searchHistory.value = next;
+  try {
+    localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(next));
+  } catch {
+    // 忽略存储超限
+  }
+};
+
+const clearSearchHistory = (): void => {
+  searchHistory.value = [];
+  try {
+    localStorage.removeItem(SEARCH_HISTORY_KEY);
+  } catch {
+    // 忽略异常
+  }
+};
+
 const togglePlay = (): void => {
   const bridge = getAndroidBridge();
   if (!bridge) return;
@@ -2093,6 +2252,7 @@ const openPlaylist = async (pl: OnlinePlaylist): Promise<void> => {
 const runSearch = async (): Promise<void> => {
   const kw = searchQuery.value.trim();
   if (!kw) return;
+  recordSearchHistory(kw);
   hasSearched.value = true;
   searching.value = true;
   try {
@@ -2115,17 +2275,19 @@ const browseCategory = (keyword: string): void => {
   void runSearch();
 };
 
-watch(activeTab, (tab) => {
-  if (tab === "discover") void loadPlaylists();
-  if (tab === "account") {
-    refreshLocalCollections();
+watch(
+  activeTab,
+  (tab) => {
+    if (tab === "discover") void loadPlaylists();
+    if (tab === "account") {
+      refreshLocalCollections();
     refreshPlayStats();
     refreshDownloads();
     if (ncmLoggedIn.value && !ncmProfile.value && !loadingAccount.value) {
       void loadNcmAccountData();
     }
   }
-});
+}, { immediate: true });
 
 watch(playerExpanded, () => {
   syncFftActive();
@@ -2534,8 +2696,13 @@ onUnmounted(() => {
     :class="{
       'compact-list': mobilePrefs.songListStyle === 'compact',
       'reduce-motion': mobilePrefs.reduceMotion,
+      amoled: mobilePrefs.amoledBlack,
     }"
+    :style="shellPaletteStyle"
   >
+    <!-- Namida 风格动态氛围底光层 -->
+    <div class="nm-ambient-layer" />
+
     <!-- 主内容滚动视图 -->
     <div
       ref="viewportRef"
@@ -2543,7 +2710,7 @@ onUnmounted(() => {
       :class="{ recessed: playerExpanded }"
       :style="{
         paddingTop: `${Math.max(8, safeTop)}px`,
-        paddingBottom: `${hasTrack ? 132 + safeBottom : 68 + safeBottom}px`,
+        paddingBottom: `${hasTrack ? 148 + safeBottom : 80 + safeBottom}px`,
       }"
     >
       <Transition name="am-tab">
@@ -2603,8 +2770,8 @@ onUnmounted(() => {
                 <div class="am-track-sub">{{ item.artist }}</div>
               </div>
               <span class="am-track-dur">{{ formatDurationSec(item.duration) }}</span>
-              <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
-                <MobileIcon name="plus" :size="17" />
+              <button class="am-row-action" title="更多操作" @click.stop="openTrackMenu(item, activeGroupTracks, idx)">
+                <MobileIcon name="more-v" :size="17" />
               </button>
             </div>
           </div>
@@ -2657,8 +2824,8 @@ onUnmounted(() => {
                   <div class="am-track-title">{{ item.title }}</div>
                   <div class="am-track-sub">{{ item.artist }}</div>
                 </div>
-                <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
-                  <MobileIcon name="plus" :size="17" />
+                <button class="am-row-action" title="更多操作" @click.stop="openTrackMenu(item, visibleLibraryTracks, idx)">
+                  <MobileIcon name="more-v" :size="17" />
                 </button>
               </div>
             </div>
@@ -2709,52 +2876,57 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 一级首页：Apple Music 经典资料库 -->
+        <!-- 一级首页：对齐 Namida 资料库（紧凑 2x2 状态条 + 描边快捷按钮 + 专辑网格） -->
         <div v-else :key="'lib-root'" class="am-nav-pane">
-          <header class="am-top-bar">
-            <div class="am-top-spacer" />
-            <div class="am-top-actions">
-              <button class="am-text-red-btn" @click="handlePickAudio">导入</button>
-              <button class="am-icon-red-btn" :class="{ spinning: scanning }" title="扫描" @click="triggerScan">
-                <MobileIcon name="refresh" :size="20" />
+          <header class="nm-top-bar">
+            <div class="nm-top-left">
+              <button class="nm-icon-btn" title="菜单" @click="navDrawerOpen = true">
+                <MobileIcon name="menu" :size="21" />
+              </button>
+              <span class="nm-brand">资料库</span>
+            </div>
+            <div class="nm-top-icons">
+              <button class="nm-icon-btn" title="搜索" @click="switchTab('search')">
+                <MobileIcon name="search" :size="20" />
+              </button>
+              <button class="nm-icon-btn" :class="{ spinning: scanning }" title="扫描" @click="triggerScan">
+                <MobileIcon name="refresh" :size="19" />
               </button>
             </div>
           </header>
-          <h1 class="am-large-title">资料库</h1>
 
-          <!-- 分类导航列表 -->
+          <!-- Namida 紧凑 2x2 分类统计条 -->
           <div class="am-category-list">
             <button class="am-category-row" @click="openLibraryCategory('songs')">
-              <span class="am-cat-icon"><MobileIcon name="music" :size="21" /></span>
-              <span class="am-cat-body">
-                <span class="am-cat-label">歌曲</span>
-                <span class="am-cat-count">{{ visibleLibraryTracks.length || "" }}</span>
-                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-              </span>
+              <MobileIcon name="music" :size="19" class="nm-stat-ico" />
+              <span class="am-cat-label">歌曲</span>
+              <span class="am-cat-count">{{ visibleLibraryTracks.length || 0 }}</span>
             </button>
             <button class="am-category-row" @click="openLibraryCategory('albums')">
-              <span class="am-cat-icon"><MobileIcon name="disc" :size="21" /></span>
-              <span class="am-cat-body">
-                <span class="am-cat-label">专辑</span>
-                <span class="am-cat-count">{{ albumGroups.length || "" }}</span>
-                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-              </span>
+              <MobileIcon name="disc" :size="19" class="nm-stat-ico" />
+              <span class="am-cat-label">专辑</span>
+              <span class="am-cat-count">{{ albumGroups.length || 0 }}</span>
             </button>
             <button class="am-category-row" @click="openLibraryCategory('artists')">
-              <span class="am-cat-icon"><MobileIcon name="user" :size="21" /></span>
-              <span class="am-cat-body">
-                <span class="am-cat-label">歌手</span>
-                <span class="am-cat-count">{{ artistGroups.length || "" }}</span>
-                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-              </span>
+              <MobileIcon name="user" :size="19" class="nm-stat-ico" />
+              <span class="am-cat-label">歌手</span>
+              <span class="am-cat-count">{{ artistGroups.length || 0 }}</span>
             </button>
             <button class="am-category-row last" @click="openLibraryCategory('folders')">
-              <span class="am-cat-icon"><MobileIcon name="folder" :size="21" /></span>
-              <span class="am-cat-body">
-                <span class="am-cat-label">文件夹</span>
-                <span class="am-cat-count">{{ folderGroups.length || "" }}</span>
-                <MobileIcon name="chevron-right" :size="16" class="am-chevron" />
-              </span>
+              <MobileIcon name="folder" :size="19" class="nm-stat-ico" />
+              <span class="am-cat-label">文件夹</span>
+              <span class="am-cat-count">{{ folderGroups.length || 0 }}</span>
+            </button>
+          </div>
+
+          <div class="nm-action-strip">
+            <button class="nm-outline-btn" @click="triggerScan">
+              <MobileIcon name="refresh" :size="14" />
+              <span>扫描音乐</span>
+            </button>
+            <button class="nm-outline-btn" @click="handlePickAudio">
+              <MobileIcon name="plus" :size="14" />
+              <span>导入音频</span>
             </button>
           </div>
 
@@ -2865,57 +3037,178 @@ onUnmounted(() => {
                 <div class="am-track-title">{{ item.title }}</div>
                 <div class="am-track-sub">{{ item.artist }}</div>
               </div>
-              <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
-                <MobileIcon name="plus" :size="17" />
+              <button class="am-row-action" title="更多操作" @click.stop="openTrackMenu(item, activePlaylistTracks, idx)">
+                <MobileIcon name="more-v" :size="17" />
               </button>
             </div>
           </div>
         </div>
 
-        <!-- 发现首页 -->
+        <!-- 发现首页（对齐 Namida Home：Mixes 横向推荐 + Recent Listens + Top Recents） -->
         <div v-else key="discover-root" class="am-nav-pane">
-          <header class="am-top-bar">
-            <div class="am-top-spacer" />
-            <button
-              class="am-icon-red-btn"
-              :class="{ spinning: loadingPlaylists }"
-              title="刷新"
-              @click="playlists = []; loadPlaylists()"
-            >
-              <MobileIcon name="refresh" :size="20" />
-            </button>
+          <header class="nm-top-bar">
+            <div class="nm-top-left">
+              <button class="nm-icon-btn" title="菜单" @click="navDrawerOpen = true">
+                <MobileIcon name="menu" :size="21" />
+              </button>
+              <span class="nm-brand">SPlayer</span>
+            </div>
+            <div class="nm-top-icons">
+              <button class="nm-icon-btn" title="搜索" @click="switchTab('search')">
+                <MobileIcon name="search" :size="20" />
+              </button>
+              <button
+                class="nm-icon-btn"
+                :class="{ spinning: loadingPlaylists }"
+                title="刷新"
+                @click="playlists = []; loadPlaylists()"
+              >
+                <MobileIcon name="refresh" :size="19" />
+              </button>
+              <button
+                class="nm-icon-btn"
+                title="设置"
+                @click="
+                  activeTab = 'account';
+                  settingsSection = 'home';
+                  showSettingsPage = true;
+                  refreshCacheStats();
+                "
+              >
+                <MobileIcon name="settings" :size="20" />
+              </button>
+            </div>
           </header>
-          <h1 class="am-large-title">发现</h1>
+
+          <!-- 本机曲库快捷栏（无论在线与否都让首页立即可用） -->
+          <div class="am-category-list nm-home-quick">
+            <button class="am-category-row" @click="navigateFromDrawer('songs')">
+              <MobileIcon name="music" :size="18" class="nm-stat-ico" />
+              <span class="am-cat-label">歌曲</span>
+              <span class="am-cat-count">{{ visibleLibraryTracks.length || 0 }}</span>
+            </button>
+            <button class="am-category-row" @click="navigateFromDrawer('albums')">
+              <MobileIcon name="disc" :size="18" class="nm-stat-ico" />
+              <span class="am-cat-label">专辑</span>
+              <span class="am-cat-count">{{ albumGroups.length || 0 }}</span>
+            </button>
+            <button class="am-category-row" @click="navigateFromDrawer('favorites')">
+              <MobileIcon name="heart-outline" :size="18" class="nm-stat-ico" />
+              <span class="am-cat-label">收藏</span>
+              <span class="am-cat-count">{{ localFavoritesList.length }}</span>
+            </button>
+            <button class="am-category-row last" @click="navigateFromDrawer('stats')">
+              <MobileIcon name="history" :size="18" class="nm-stat-ico" />
+              <span class="am-cat-label">最近</span>
+              <span class="am-cat-count">{{ playStatsData.recent.length }}</span>
+            </button>
+          </div>
 
           <div v-if="loadingPlaylists" class="am-status-note">正在加载精选推荐…</div>
 
-          <template v-else-if="playlists.length > 0">
-            <!-- 横向编辑精选卡片（Apple Music Top Picks） -->
-            <div class="am-section-head">
-              <h2 class="am-section-title">为你推荐</h2>
+          <!-- 离线/加载失败优雅兜底卡片 -->
+          <div v-else-if="playlists.length === 0" class="nm-empty-card">
+            <MobileIcon name="cloud" :size="28" class="nm-empty-ico" />
+            <div class="nm-empty-title">暂未获取到在线精选推荐</div>
+            <div class="nm-empty-sub">请检查网络连接，或直接从本机曲库开始播放</div>
+            <div class="nm-empty-actions">
+              <button class="nm-outline-btn" @click="loadPlaylists">
+                <MobileIcon name="refresh" :size="14" />
+                <span>重试加载</span>
+              </button>
+              <button class="nm-outline-btn accent" @click="navigateFromDrawer('songs')">
+                <MobileIcon name="music" :size="14" />
+                <span>打开曲库</span>
+              </button>
+            </div>
+          </div>
+
+          <template v-else>
+            <!-- Mixes 精选合集 -->
+            <div class="nm-sec-head">
+              <span class="nm-sec-left">
+                <MobileIcon name="grid" :size="17" class="nm-sec-ico" />
+                <span class="nm-sec-title">精选推荐</span>
+              </span>
+              <button class="nm-outline-btn nm-sec-more" @click="discoverFilter = 'all'">
+                <span>全部</span>
+              </button>
             </div>
             <div class="am-carousel">
               <div
                 v-for="pl in heroPlaylists"
                 :key="pl.id"
-                class="am-editorial-card"
+                class="nm-mix-card"
                 @click="openPlaylist(pl)"
               >
-                <div class="am-editorial-kicker">NCM 精选歌单</div>
-                <div class="am-editorial-heading">{{ pl.name }}</div>
-                <div class="am-editorial-art-wrap">
-                  <img :src="pl.coverUrl" loading="lazy" alt="" class="am-editorial-art" />
+                <div class="nm-mix-art-wrap">
+                  <img :src="pl.coverUrl" loading="lazy" alt="" class="nm-mix-art" />
+                  <span class="nm-mix-badge">{{ formatPlayCount(pl.playCount) }}</span>
                 </div>
+                <div class="nm-mix-title">{{ pl.name }}</div>
+                <div class="nm-mix-sub">NCM 精选歌单</div>
               </div>
             </div>
 
-            <!-- 2 列纯封面推荐网格 -->
-            <div class="am-section-head">
-              <h2 class="am-section-title">热门歌单</h2>
+            <!-- Recent Listens 最近听过（有记录时展示） -->
+            <template v-if="playStatsData.recent.length > 0">
+              <div class="nm-sec-head">
+                <span class="nm-sec-left">
+                  <MobileIcon name="history" :size="17" class="nm-sec-ico" />
+                  <span class="nm-sec-title">最近听过</span>
+                </span>
+                <button
+                  class="nm-outline-btn nm-sec-more"
+                  @click="activeTab = 'account'; openStatsView('recent')"
+                >
+                  <span>更多</span>
+                </button>
+              </div>
+              <div class="am-carousel">
+                <div
+                  v-for="(entry, idx) in playStatsData.recent.slice(0, 8)"
+                  :key="`rc-${entry.track.id}-${idx}`"
+                  class="nm-recent-card"
+                  @click="playTrackList(playStatsData.recent.map(r => r.track), idx, true)"
+                >
+                  <div class="nm-recent-art-wrap">
+                    <img v-if="entry.track.coverUrl" :src="entry.track.coverUrl" loading="lazy" alt="" />
+                    <div v-else class="nm-recent-ph">
+                      <MobileIcon name="music" :size="20" />
+                    </div>
+                    <span class="nm-recent-pill">{{ entry.playCount }} 次</span>
+                  </div>
+                  <div class="nm-recent-title">{{ entry.track.title }}</div>
+                  <div class="nm-recent-artist">{{ entry.track.artist }}</div>
+                </div>
+              </div>
+            </template>
+
+            <!-- Top Recents 热门歌单 -->
+            <div class="nm-sec-head">
+              <span class="nm-sec-left">
+                <MobileIcon name="playlist" :size="17" class="nm-sec-ico" />
+                <span class="nm-sec-title">热门歌单</span>
+              </span>
+            </div>
+            <div class="m3-filter-row">
+              <button
+                v-for="chip in ([
+                  { key: 'all', label: '全部' },
+                  { key: 'picks', label: '推荐' },
+                  { key: 'hot', label: '热播' },
+                ] as const)"
+                :key="chip.key"
+                class="m3-chip"
+                :class="{ active: discoverFilter === chip.key }"
+                @click="triggerHaptic('tick'); discoverFilter = chip.key"
+              >
+                {{ chip.label }}
+              </button>
             </div>
             <div class="am-album-grid">
               <div
-                v-for="pl in gridPlaylists"
+                v-for="pl in (discoverFilter === 'picks' ? heroPlaylists : gridPlaylists)"
                 :key="pl.id"
                 class="am-album-card"
                 @click="openPlaylist(pl)"
@@ -2924,7 +3217,7 @@ onUnmounted(() => {
                   <img :src="pl.coverUrl" loading="lazy" alt="" class="am-album-art" />
                 </div>
                 <div class="am-album-title two-line">{{ pl.name }}</div>
-                <div class="am-album-artist">{{ formatPlayCount(pl.playCount) }}次播放</div>
+                <div class="am-album-artist">{{ formatPlayCount(pl.playCount) }} 次播放</div>
               </div>
             </div>
           </template>
@@ -2933,10 +3226,21 @@ onUnmounted(() => {
         </div>
       </section>
 
-      <!-- ==================== Tab 3: 搜索（Apple Music 搜索 + 浏览类别） ==================== -->
+      <!-- ==================== Tab 3: 搜索（Namida 胶囊搜索 + 历史 + 分类标签） ==================== -->
       <section v-else-if="activeTab === 'search'" key="search" class="am-page">
-        <div class="am-top-spacer-lg" />
-        <h1 class="am-large-title">搜索</h1>
+        <header class="nm-top-bar">
+          <div class="nm-top-left">
+            <button class="nm-icon-btn" title="菜单" @click="navDrawerOpen = true">
+              <MobileIcon name="menu" :size="21" />
+            </button>
+            <span class="nm-brand">搜索</span>
+          </div>
+          <div class="nm-top-icons">
+            <button v-if="searchQuery" class="nm-icon-btn" title="清空" @click="clearSearch">
+              <MobileIcon name="close" :size="19" />
+            </button>
+          </div>
+        </header>
 
         <div class="am-search-box">
           <MobileIcon name="search" :size="17" class="am-search-icon" />
@@ -2944,7 +3248,7 @@ onUnmounted(() => {
             v-model="searchQuery"
             type="search"
             class="am-search-input"
-            placeholder="艺人、歌曲、专辑"
+            placeholder="搜索歌曲、歌手、专辑…"
             enterkeyhint="search"
             @keyup.enter="runSearch"
           />
@@ -2972,20 +3276,44 @@ onUnmounted(() => {
 
         <div v-if="searching" class="am-status-note">正在搜索…</div>
 
-        <!-- 空态：Apple Music 风格浏览类别瓷砖 -->
+        <!-- 空态：搜索历史 + Namida 柔和暖灰图标分类标签 -->
         <template v-else-if="!hasSearched">
-          <div class="am-section-head compact">
-            <h2 class="am-section-title">浏览类别</h2>
+          <template v-if="searchHistory.length > 0">
+            <div class="nm-sec-head">
+              <span class="nm-sec-left">
+                <MobileIcon name="history" :size="16" class="nm-sec-ico" />
+                <span class="nm-sec-title">搜索历史</span>
+              </span>
+              <button class="nm-outline-btn nm-sec-more" @click="clearSearchHistory">清空</button>
+            </div>
+            <div class="nm-history-chips">
+              <button
+                v-for="kw in searchHistory"
+                :key="kw"
+                class="nm-outline-btn nm-hist-chip"
+                @click="browseCategory(kw)"
+              >
+                {{ kw }}
+              </button>
+            </div>
+          </template>
+
+          <div class="nm-sec-head">
+            <span class="nm-sec-left">
+              <MobileIcon name="grid" :size="16" class="nm-sec-ico" />
+              <span class="nm-sec-title">热门探索</span>
+            </span>
           </div>
-          <div class="am-browse-grid">
+          <div class="nm-cat-grid">
             <button
               v-for="cat in BROWSE_CATEGORIES"
               :key="cat.label"
-              class="am-browse-tile"
-              :style="{ background: cat.gradient }"
+              class="nm-cat-chip"
               @click="browseCategory(cat.keyword)"
             >
-              <span class="am-browse-label">{{ cat.label }}</span>
+              <MobileIcon :name="cat.icon" :size="18" class="nm-cat-ico" />
+              <span class="nm-cat-name">{{ cat.label }}</span>
+              <MobileIcon name="chevron-right" :size="14" class="nm-cat-arr" />
             </button>
           </div>
         </template>
@@ -3008,10 +3336,14 @@ onUnmounted(() => {
             </div>
             <div class="am-track-body">
               <div class="am-track-title">{{ item.title }}</div>
-              <div class="am-track-sub">歌曲 · {{ item.artist }} · {{ platformLabel(item.source) }}</div>
+              <div class="am-track-sub">{{ item.artist }} · {{ platformLabel(item.source) }}</div>
             </div>
-            <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
-              <MobileIcon name="plus" :size="17" />
+            <button
+              class="am-row-action"
+              title="更多操作"
+              @click.stop="openTrackMenu(item, searchResults, idx)"
+            >
+              <MobileIcon name="more-v" :size="17" />
             </button>
           </div>
         </div>
@@ -3197,8 +3529,8 @@ onUnmounted(() => {
               >
                 <MobileIcon name="trash" :size="16" />
               </button>
-              <button class="am-row-action" title="加入队列" @click.stop="enqueueTrack(item)">
-                <MobileIcon name="plus" :size="17" />
+              <button class="am-row-action" title="更多操作" @click.stop="openTrackMenu(item, accountPlaylistTracks, idx)">
+                <MobileIcon name="more-v" :size="17" />
               </button>
             </div>
           </div>
@@ -3206,20 +3538,25 @@ onUnmounted(() => {
 
         <!-- 一级首页：我的账号与本机数据 -->
         <div v-else key="account-root" class="am-nav-pane">
-          <header class="am-top-bar">
-            <div class="am-top-spacer" />
-            <div class="am-top-actions">
+          <header class="nm-top-bar">
+            <div class="nm-top-left">
+              <button class="nm-icon-btn" title="菜单" @click="navDrawerOpen = true">
+                <MobileIcon name="menu" :size="21" />
+              </button>
+              <span class="nm-brand">我的</span>
+            </div>
+            <div class="nm-top-icons">
               <button
                 v-if="ncmLoggedIn"
-                class="am-icon-red-btn"
+                class="nm-icon-btn"
                 :class="{ spinning: loadingAccount }"
                 title="刷新"
                 @click="loadNcmAccountData"
               >
-                <MobileIcon name="refresh" :size="20" />
+                <MobileIcon name="refresh" :size="19" />
               </button>
               <button
-                class="am-icon-red-btn"
+                class="nm-icon-btn"
                 title="设置"
                 @click="
                   settingsSection = 'home';
@@ -3227,47 +3564,34 @@ onUnmounted(() => {
                   refreshCacheStats();
                 "
               >
-                <MobileIcon name="settings" :size="21" />
+                <MobileIcon name="settings" :size="20" />
               </button>
             </div>
           </header>
-          <h1 class="am-large-title">我的</h1>
 
-          <!-- 本机快捷入口（无论是否登录 NCM 均可用） -->
+          <!-- Namida 紧凑 2x2 统计快捷条 -->
           <div class="am-quick-grid">
             <button class="am-quick-tile" @click="openStatsView('recent')">
-              <MobileIcon name="history" :size="20" class="am-quick-ico red" />
-              <div class="am-quick-text">
-                <div class="am-quick-title">最近播放</div>
-                <div class="am-quick-sub">{{ playStatsData.recent.length }} 首</div>
-              </div>
+              <MobileIcon name="history" :size="18" class="nm-stat-ico" />
+              <span class="am-quick-title">最近播放</span>
+              <span class="am-quick-sub">{{ playStatsData.recent.length }}</span>
             </button>
             <button class="am-quick-tile" @click="openStatsView('top')">
-              <MobileIcon name="chart" :size="20" class="am-quick-ico purple" />
-              <div class="am-quick-text">
-                <div class="am-quick-title">听歌统计</div>
-                <div class="am-quick-sub">{{ playStatsData.summary.totalPlayCount }} 次</div>
-              </div>
+              <MobileIcon name="chart" :size="18" class="nm-stat-ico" />
+              <span class="am-quick-title">听歌统计</span>
+              <span class="am-quick-sub">{{ playStatsData.summary.totalPlayCount }}</span>
             </button>
             <button class="am-quick-tile" @click="openDownloadsView">
-              <MobileIcon name="download" :size="20" class="am-quick-ico blue" />
-              <div class="am-quick-text">
-                <div class="am-quick-title">离线下载</div>
-                <div class="am-quick-sub">
-                  {{
-                    activeDownloadCount > 0
-                      ? `${activeDownloadCount} 首下载中`
-                      : `${doneDownloadCount} 首已下载`
-                  }}
-                </div>
-              </div>
+              <MobileIcon name="download" :size="18" class="nm-stat-ico" />
+              <span class="am-quick-title">离线下载</span>
+              <span class="am-quick-sub">
+                {{ activeDownloadCount > 0 ? `${activeDownloadCount}↓` : doneDownloadCount }}
+              </span>
             </button>
             <button class="am-quick-tile" @click="openLocalFavorites">
-              <MobileIcon name="heart" :size="20" class="am-quick-ico pink" />
-              <div class="am-quick-text">
-                <div class="am-quick-title">本地收藏</div>
-                <div class="am-quick-sub">{{ localFavoritesList.length }} 首</div>
-              </div>
+              <MobileIcon name="heart-outline" :size="18" class="nm-stat-ico" />
+              <span class="am-quick-title">本地收藏</span>
+              <span class="am-quick-sub">{{ localFavoritesList.length }}</span>
             </button>
           </div>
 
@@ -3428,7 +3752,8 @@ onUnmounted(() => {
       <div
         v-if="hasTrack && !playerExpanded"
         class="am-mini-player"
-        :style="{ bottom: `${58 + Math.max(0, safeBottom)}px` }"
+        :class="{ playing: isPlaying }"
+        :style="{ bottom: `${62 + Math.max(0, safeBottom)}px` }"
         @click="playerExpanded = true"
       >
         <div class="am-mini-cover">
@@ -3439,11 +3764,14 @@ onUnmounted(() => {
           <div class="am-mini-title">{{ loadingTrack ? "正在加载…" : title }}</div>
           <div class="am-mini-artist">{{ rawArtist || artist }}</div>
         </div>
-        <button class="am-mini-btn" title="播放/暂停" @click.stop="togglePlay">
-          <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="20" />
+        <button class="am-mini-btn" title="上一曲" @click.stop="skipPrev">
+          <MobileIcon name="prev" :size="17" />
+        </button>
+        <button class="am-mini-btn primary" title="播放/暂停" @click.stop="togglePlay">
+          <MobileIcon :name="isPlaying ? 'pause' : 'play'" :size="17" />
         </button>
         <button class="am-mini-btn" title="下一曲" @click.stop="skipNext">
-          <MobileIcon name="next" :size="21" />
+          <MobileIcon name="next" :size="17" />
         </button>
         <div class="am-mini-progress">
           <div class="am-mini-progress-fill" :style="{ width: `${progressPercent}%` }" />
@@ -3451,22 +3779,25 @@ onUnmounted(() => {
       </div>
     </Transition>
 
-    <!-- ==================== Apple Music 底部磨砂 Tab 栏 ==================== -->
+    <!-- ==================== Namida 底部轻盈图标导航栏 ==================== -->
     <nav class="am-tab-bar" :style="{ paddingBottom: `${safeBottom}px` }">
       <button
         v-for="tab in ([
-          { key: 'discover', label: '发现', icon: 'discover' },
+          { key: 'discover', label: '首页', icon: 'home' },
           { key: 'library', label: '资料库', icon: 'library' },
           { key: 'search', label: '搜索', icon: 'search' },
-          { key: 'account', label: '我的', icon: 'user' },
+          { key: 'account', label: '我的', icon: 'playlist' },
         ] as const)"
         :key="tab.key"
         class="am-tab-item"
         :class="{ active: activeTab === tab.key }"
+        :aria-label="tab.label"
         @click="switchTab(tab.key)"
       >
-        <MobileIcon :name="tab.icon" :size="22" />
-        <span class="am-tab-label">{{ tab.label }}</span>
+        <span class="m3-nav-pill">
+          <MobileIcon :name="tab.icon" :size="20" />
+        </span>
+        <span v-if="activeTab === tab.key" class="am-tab-label">{{ tab.label }}</span>
       </button>
     </nav>
 
@@ -3738,15 +4069,224 @@ onUnmounted(() => {
       </div>
     </Transition>
 
+    <!-- Namida 左侧滑出导航抽屉 -->
+    <Transition name="fade">
+      <div v-if="navDrawerOpen" class="nm-drawer-backdrop" @click="navDrawerOpen = false" />
+    </Transition>
+    <Transition name="nm-drawer-left">
+      <aside
+        v-if="navDrawerOpen"
+        class="nm-nav-drawer"
+        :style="{
+          paddingTop: `${Math.max(18, safeTop + 10)}px`,
+          paddingBottom: `${Math.max(16, safeBottom + 10)}px`,
+        }"
+      >
+        <div class="nm-drawer-brand">
+          <div class="nm-drawer-logo">S</div>
+          <span class="nm-drawer-name">SPlayer</span>
+        </div>
+
+        <nav class="nm-drawer-items">
+          <button
+            class="nm-drawer-item"
+            :class="{ active: activeTab === 'discover' }"
+            @click="navigateFromDrawer('home')"
+          >
+            <MobileIcon name="home" :size="19" />
+            <span>首页</span>
+          </button>
+          <button
+            class="nm-drawer-item"
+            :class="{ active: activeTab === 'library' && libraryView === 'songs' }"
+            @click="navigateFromDrawer('songs')"
+          >
+            <MobileIcon name="music" :size="19" />
+            <span>歌曲</span>
+            <span class="nm-drawer-cnt">{{ visibleLibraryTracks.length || "" }}</span>
+          </button>
+          <button
+            class="nm-drawer-item"
+            :class="{ active: activeTab === 'library' && libraryView === 'albums' }"
+            @click="navigateFromDrawer('albums')"
+          >
+            <MobileIcon name="disc" :size="19" />
+            <span>专辑</span>
+            <span class="nm-drawer-cnt">{{ albumGroups.length || "" }}</span>
+          </button>
+          <button
+            class="nm-drawer-item"
+            :class="{ active: activeTab === 'library' && libraryView === 'artists' }"
+            @click="navigateFromDrawer('artists')"
+          >
+            <MobileIcon name="user" :size="19" />
+            <span>歌手</span>
+            <span class="nm-drawer-cnt">{{ artistGroups.length || "" }}</span>
+          </button>
+          <button
+            class="nm-drawer-item"
+            :class="{ active: activeTab === 'library' && libraryView === 'folders' }"
+            @click="navigateFromDrawer('folders')"
+          >
+            <MobileIcon name="folder" :size="19" />
+            <span>文件夹</span>
+            <span class="nm-drawer-cnt">{{ folderGroups.length || "" }}</span>
+          </button>
+          <div class="nm-drawer-sep" />
+          <button class="nm-drawer-item" @click="navigateFromDrawer('favorites')">
+            <MobileIcon name="heart-outline" :size="19" />
+            <span>本地收藏</span>
+            <span class="nm-drawer-cnt">{{ localFavoritesList.length || "" }}</span>
+          </button>
+          <button class="nm-drawer-item" @click="navigateFromDrawer('stats')">
+            <MobileIcon name="history" :size="19" />
+            <span>听歌统计</span>
+          </button>
+          <button class="nm-drawer-item" @click="navigateFromDrawer('downloads')">
+            <MobileIcon name="download" :size="19" />
+            <span>离线下载</span>
+          </button>
+          <button class="nm-drawer-item" @click="navigateFromDrawer('queue')">
+            <MobileIcon name="queue" :size="19" />
+            <span>待播清单</span>
+            <span class="nm-drawer-cnt">{{ queueItems.length || "" }}</span>
+          </button>
+        </nav>
+
+        <!-- Namida 标志性底部 3 档主题速切条 -->
+        <div class="nm-drawer-footer">
+          <div class="nm-theme-strip">
+            <button
+              class="nm-theme-btn"
+              :class="{ active: mobilePrefs.dynamicTheme && !mobilePrefs.amoledBlack }"
+              title="动态取色"
+              @click="setNamidaThemeMode('dynamic')"
+            >
+              <MobileIcon name="sparkles" :size="17" />
+              <span>动态</span>
+            </button>
+            <button
+              class="nm-theme-btn"
+              :class="{ active: !mobilePrefs.dynamicTheme && !mobilePrefs.amoledBlack }"
+              title="暖灰炭"
+              @click="setNamidaThemeMode('warm')"
+            >
+              <MobileIcon name="sun" :size="17" />
+              <span>暖炭</span>
+            </button>
+            <button
+              class="nm-theme-btn"
+              :class="{ active: mobilePrefs.amoledBlack }"
+              title="AMOLED 纯黑"
+              @click="setNamidaThemeMode('amoled')"
+            >
+              <MobileIcon name="moon" :size="17" />
+              <span>纯黑</span>
+            </button>
+          </div>
+          <div class="nm-drawer-btns">
+            <button class="nm-outline-btn" @click="navDrawerOpen = false; triggerScan()">
+              <MobileIcon name="refresh" :size="15" />
+              <span>扫描音乐</span>
+            </button>
+            <button class="nm-outline-btn" @click="navigateFromDrawer('settings')">
+              <MobileIcon name="settings" :size="15" />
+              <span>设置</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+    </Transition>
+
     <!-- 弹层遮罩 -->
     <Transition name="fade">
       <div v-if="activeDrawer !== 'none'" class="am-backdrop" @click="activeDrawer = 'none'" />
     </Transition>
 
     <Transition name="am-drawer" mode="out-in">
+      <!-- Namida 曲目快捷操作菜单 -->
+      <section
+        v-if="activeDrawer === 'trackMenu' && trackMenuItem"
+        key="trackMenu"
+        class="am-sheet"
+        :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
+      >
+        <div class="am-sheet-handle" />
+        <div class="am-more-header">
+          <div class="am-row-art">
+            <img v-if="trackMenuItem.coverUrl" :src="trackMenuItem.coverUrl" alt="" />
+            <MobileIcon v-else name="music" :size="18" class="am-art-placeholder-icon" />
+          </div>
+          <div class="am-track-body">
+            <div class="am-track-title">{{ trackMenuItem.title }}</div>
+            <div class="am-track-sub">{{ trackMenuItem.artist }}</div>
+          </div>
+        </div>
+        <div class="am-inset-group">
+          <button
+            class="am-table-row btn"
+            @click="
+              playTrackList(trackMenuList, trackMenuIndex, true);
+              activeDrawer = 'none';
+            "
+          >
+            <span class="am-table-label">立即播放</span>
+            <MobileIcon name="play" :size="16" class="am-chevron" />
+          </button>
+          <button
+            class="am-table-row btn"
+            @click="
+              enqueueTrack(trackMenuItem);
+              activeDrawer = 'none';
+            "
+          >
+            <span class="am-table-label">加入待播清单</span>
+            <MobileIcon name="plus" :size="16" class="am-chevron" />
+          </button>
+          <button
+            class="am-table-row btn"
+            @click="
+              toggleLikeTrack(trackMenuItem);
+              activeDrawer = 'none';
+            "
+          >
+            <span class="am-table-label" :class="{ red: isTrackLiked(trackMenuItem) }">
+              {{ isTrackLiked(trackMenuItem) ? "取消喜欢" : "添加到我喜欢的音乐" }}
+            </span>
+            <MobileIcon
+              :name="isTrackLiked(trackMenuItem) ? 'heart' : 'heart-outline'"
+              :size="17"
+              class="am-chevron"
+              :class="{ red: isTrackLiked(trackMenuItem) }"
+            />
+          </button>
+          <button
+            class="am-table-row btn"
+            @click="
+              playlistTargetTrack = trackMenuItem;
+              newPlaylistName = '';
+              activeDrawer = 'addToPlaylist';
+            "
+          >
+            <span class="am-table-label">收藏到歌单</span>
+            <MobileIcon name="folder-plus" :size="17" class="am-chevron" />
+          </button>
+          <button
+            class="am-table-row btn last"
+            @click="
+              enqueueTrackDownload(trackMenuItem);
+              activeDrawer = 'none';
+            "
+          >
+            <span class="am-table-label">下载到本地</span>
+            <MobileIcon name="download" :size="17" class="am-chevron" />
+          </button>
+        </div>
+      </section>
+
       <!-- 待播清单抽屉 -->
       <section
-        v-if="activeDrawer === 'queue'"
+        v-else-if="activeDrawer === 'queue'"
         key="queue"
         class="am-sheet scrollable"
         :style="{ paddingBottom: `${Math.max(20, safeBottom + 12)}px` }"
@@ -4337,10 +4877,10 @@ body,
   padding: 0;
   overflow: hidden;
   font-family:
-    -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
-    "Noto Sans SC", "HarmonyOS Sans", sans-serif;
-  background: #000000;
-  color: #ffffff;
+    "LexendDeca", "PingFang SC", "Noto Sans SC", "HarmonyOS Sans", -apple-system,
+    BlinkMacSystemFont, sans-serif;
+  background: var(--md-surface-solid, #151112);
+  color: var(--md-on-surface, #f0ecec);
   -webkit-font-smoothing: antialiased;
 }
 button {
@@ -4351,27 +4891,29 @@ button {
 </style>
 
 <style scoped>
-/* 设计令牌：纯正 Apple Music 深色模式 */
+/* 设计令牌：默认柔紫深色，运行时由 shellPaletteStyle 根据当前播放封面动态注入 */
 .am-shell {
-  --am-red: #fa2d48;
-  --am-red-tint: rgba(250, 45, 72, 0.16);
-  --am-bg: #000000;
-  --am-surface: #1c1c1e;
-  --am-surface-2: #2c2c2e;
-  --am-sep: rgba(255, 255, 255, 0.11);
-  --am-label: #ffffff;
-  --am-label-2: rgba(235, 235, 245, 0.6);
-  --am-label-3: rgba(235, 235, 245, 0.36);
+  --am-red: var(--md-primary, #cabdff);
+  --am-red-tint: var(--md-primary-container, #3e2e6f);
+  --am-bg: var(--md-surface-solid, #0e0e14);
+  --am-surface: var(--md-surface-low, #171721);
+  --am-surface-2: var(--md-surface-high, #252534);
+  --am-sep: transparent;
+  --am-label: var(--md-on-surface, #f2f0f8);
+  --am-label-2: var(--md-on-surface-variant, rgba(226, 222, 240, 0.72));
+  --am-label-3: var(--md-on-surface-muted, rgba(212, 206, 232, 0.48));
 
   position: relative;
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--am-bg);
-  color: var(--am-label);
+  background: var(--md-bg, #0e0e14);
+  color: var(--md-on-surface, #f2f0f8);
 }
 
 .am-viewport {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
   overflow-y: auto;
@@ -6842,8 +7384,1221 @@ button {
 
 .am-offset-val {
   min-width: 50px;
-  background: rgba(250, 45, 72, 0.16);
-  color: #ff8e9e;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-weight: 700;
+}
+
+/* =====================================================================
+ * Namida 视觉层（暖灰炭底色 + Lexend Deca + 细腻描边卡片 + 柔和圆角）
+ * 严格保留详情播放页（AMLLLyrics + BackgroundRender + 裸三键播控）原有特色
+ * ===================================================================== */
+
+.nm-top-bar {
+  height: 50px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.nm-brand {
+  font-size: 24px;
   font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--md-on-surface);
+}
+
+.nm-top-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.nm-icon-btn {
+  width: 38px;
+  height: 38px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--nm-icon);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.nm-icon-btn:active {
+  background: rgba(255, 255, 255, 0.08);
+  transform: scale(0.92);
+}
+
+.nm-icon-btn.spinning {
+  animation: spin 1s linear infinite;
+}
+
+.am-large-title {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--md-on-surface);
+  margin: 4px 0 12px;
+}
+
+.am-section-title {
+  font-size: 16.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--md-on-surface);
+}
+
+.am-nav-bar {
+  margin-left: -6px;
+  height: 48px;
+}
+
+.am-nav-back {
+  border-radius: 12px;
+  background: transparent;
+  color: var(--nm-icon);
+  font-size: 15px;
+  font-weight: 500;
+  padding: 6px 10px 6px 6px;
+  gap: 4px;
+}
+
+.am-nav-text-action,
+.am-text-red-btn {
+  padding: 5px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--nm-border-soft);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--md-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.am-icon-red-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--nm-icon);
+}
+
+/* Namida 区块头：[图标] 标题 + 右侧描边「全部」胶囊 */
+.nm-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 18px 0 10px;
+}
+
+.nm-sec-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.nm-sec-ico {
+  color: var(--nm-icon);
+}
+
+.nm-sec-title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--md-on-surface);
+}
+
+.nm-sec-more {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 11.5px;
+  color: var(--md-on-surface-variant);
+}
+
+/* Namida Mixes 横向精选卡片 */
+.nm-mix-card {
+  width: 218px;
+  flex-shrink: 0;
+  scroll-snap-align: start;
+}
+
+.nm-mix-card:active {
+  transform: scale(0.975);
+}
+
+.nm-mix-art-wrap {
+  position: relative;
+  height: 126px;
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--md-surface);
+  border: 1px solid var(--nm-border-soft);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+}
+
+.nm-mix-art {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.nm-mix-badge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(15, 12, 13, 0.72);
+  backdrop-filter: blur(8px);
+  color: #f0ecec;
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.nm-mix-title {
+  margin-top: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--md-on-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nm-mix-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--md-on-surface-variant);
+}
+
+/* Namida Recent Listens 最近听过方形卡片 */
+.nm-recent-card {
+  width: 112px;
+  flex-shrink: 0;
+  scroll-snap-align: start;
+}
+
+.nm-recent-card:active {
+  transform: scale(0.96);
+}
+
+.nm-recent-art-wrap {
+  position: relative;
+  width: 112px;
+  height: 112px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--md-surface);
+  border: 1px solid var(--nm-border-soft);
+}
+
+.nm-recent-art-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.nm-recent-ph {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--md-on-surface-muted);
+}
+
+.nm-recent-pill {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 6px;
+  border-radius: 7px;
+  background: rgba(15, 12, 13, 0.72);
+  backdrop-filter: blur(8px);
+  color: #f0ecec;
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.nm-recent-title {
+  margin-top: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--md-on-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nm-recent-artist {
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--md-on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 描边筛选小标签 */
+.m3-filter-row {
+  display: flex;
+  gap: 7px;
+  margin-bottom: 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.m3-filter-row::-webkit-scrollbar {
+  display: none;
+}
+
+.m3-chip {
+  height: 29px;
+  padding: 0 12px;
+  border: 1px solid var(--nm-border-soft);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--md-on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.m3-chip.active {
+  background: var(--md-primary-container);
+  border-color: var(--md-primary);
+  color: var(--md-on-primary-container);
+  font-weight: 600;
+}
+
+/* 资料库 & 我的：Namida 紧凑 2x2 状态条 */
+.am-category-list,
+.am-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 4px 0 12px;
+  border-top: none;
+}
+
+.am-category-row,
+.am-quick-tile {
+  height: 46px;
+  padding: 0 13px;
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+}
+
+.am-category-row:active,
+.am-quick-tile:active {
+  background: var(--md-surface-high);
+  transform: scale(0.97);
+}
+
+.nm-stat-ico {
+  color: var(--nm-icon);
+  flex-shrink: 0;
+}
+
+.am-cat-label,
+.am-quick-title {
+  flex: 1;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--md-on-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.am-cat-count,
+.am-quick-sub {
+  margin-top: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--md-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.nm-action-strip {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+/* 歌单与专辑 2 列网格（克制 12px 圆角 + 细腻描边） */
+.am-album-grid {
+  gap: 16px 12px;
+}
+
+.am-album-art-wrap {
+  border-radius: 12px;
+  background: var(--md-surface);
+  border: 1px solid var(--nm-border-soft);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.am-album-title {
+  margin-top: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--md-on-surface);
+}
+
+.am-album-artist {
+  font-size: 11.5px;
+  color: var(--md-on-surface-variant);
+}
+
+/* 详情页头图平滑融色 */
+.am-playlist-backdrop-fade {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--md-bg) 16%, transparent) 0%,
+    var(--md-bg) 100%
+  );
+}
+
+.am-hero-art-wrap {
+  border-radius: 14px;
+  border: 1px solid var(--nm-border-soft);
+}
+
+.am-hero-subtitle {
+  color: var(--md-primary);
+}
+
+.am-tint-btn {
+  height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-weight: 600;
+}
+
+.am-neutral-btn {
+  height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+  color: var(--md-on-surface);
+}
+
+.am-solid-btn {
+  height: 44px;
+  border-radius: 12px;
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  font-weight: 600;
+}
+
+/* 歌曲列表行（Namida 轻盈列表 + 10px 方圆封面） */
+.am-list {
+  gap: 3px;
+}
+
+.am-track-row {
+  padding: 7px 8px;
+  border-radius: 11px;
+  border: 1px solid transparent;
+  margin: 0 -4px;
+}
+
+.am-track-row:active {
+  background: var(--md-surface-low);
+}
+
+.am-track-row.current {
+  background: var(--md-primary-container);
+  border-color: color-mix(in srgb, var(--md-primary) 26%, transparent);
+}
+
+.am-track-row.current .am-track-title {
+  color: var(--md-on-primary-container);
+  font-weight: 600;
+}
+
+.am-track-body {
+  padding: 0;
+  border-bottom: none;
+}
+
+.am-row-art {
+  border-radius: 9px;
+  background: var(--md-surface);
+}
+
+.am-track-title {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--md-on-surface);
+}
+
+.am-track-sub {
+  font-size: 12px;
+  color: var(--md-on-surface-variant);
+}
+
+.am-row-action {
+  border-radius: 10px;
+  color: var(--nm-icon);
+}
+
+/* 搜索页（对齐 Namida dark2.png：胶囊搜索栏 + 细底线平台 Tab） */
+.am-search-box {
+  height: 44px;
+  border-radius: 999px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+  padding: 0 14px;
+}
+
+.am-search-clear {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.am-segmented {
+  padding: 0;
+  gap: 0;
+  border-radius: 0;
+  background: transparent;
+  border-bottom: 1px solid var(--nm-border-soft);
+  margin-bottom: 12px;
+}
+
+.am-segmented.inside,
+.am-segmented.modal {
+  padding: 3px;
+  gap: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--nm-border-soft);
+  background: rgba(0, 0, 0, 0.22);
+}
+
+.am-seg-item {
+  height: 36px;
+  border-radius: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--md-on-surface-muted);
+  position: relative;
+}
+
+.am-seg-item.active {
+  background: transparent;
+  color: var(--md-on-surface);
+  font-weight: 600;
+}
+
+.am-seg-item.active::after {
+  content: "";
+  position: absolute;
+  left: 20%;
+  right: 20%;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--md-primary);
+}
+
+.am-segmented.inside .am-seg-item,
+.am-segmented.modal .am-seg-item {
+  height: 30px;
+  border-radius: 8px;
+}
+
+.am-segmented.inside .am-seg-item.active,
+.am-segmented.modal .am-seg-item.active {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+
+.am-segmented.inside .am-seg-item.active::after,
+.am-segmented.modal .am-seg-item.active::after {
+  display: none;
+}
+
+.am-browse-tile {
+  height: 92px;
+  border-radius: 14px;
+  padding: 12px 14px;
+}
+
+/* 我的页：Namida 质感卡片 */
+.am-profile-card {
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+}
+
+.am-vip-tag {
+  border-radius: 6px;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+
+.am-shortcut-card {
+  border-radius: 14px;
+  min-height: 98px;
+  padding: 14px;
+  border: 1px solid var(--nm-border-soft);
+}
+
+.am-shortcut-card.daily {
+  background: linear-gradient(145deg, color-mix(in srgb, var(--md-primary) 38%, #1d1617) 0%, #191314 100%);
+}
+
+.am-shortcut-card.liked {
+  background: linear-gradient(145deg, color-mix(in srgb, var(--md-secondary) 28%, #1a1617) 0%, #161314 100%);
+}
+
+.am-shortcut-heart {
+  color: var(--md-primary);
+}
+
+.am-ncm-badge {
+  border-radius: 16px;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  border: 1px solid color-mix(in srgb, var(--md-primary) 35%, transparent);
+  box-shadow: none;
+}
+
+.daily-hero-tile {
+  background: linear-gradient(145deg, color-mix(in srgb, var(--md-primary) 42%, #1d1617) 0%, #191314 100%);
+}
+
+.am-inline-empty {
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+  padding: 12px 14px;
+}
+
+.am-group-label {
+  margin: 16px 0 6px 2px;
+  font-weight: 600;
+  color: var(--md-primary);
+}
+
+.am-inset-group {
+  border-radius: 14px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+}
+
+.am-group-pad {
+  border-bottom: 1px solid var(--nm-border-soft);
+}
+
+.am-table-row:not(.last)::after,
+.am-slider-row:not(.last)::after,
+.am-cand-row:not(:last-child)::after {
+  background: var(--nm-border-soft);
+}
+
+.am-table-label.red {
+  color: var(--md-primary);
+}
+
+.ios-switch {
+  width: 44px;
+  height: 24px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.ios-switch::after {
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  background: rgba(255, 255, 255, 0.72);
+  box-shadow: none;
+}
+
+.ios-switch.on {
+  background: var(--md-primary-container);
+  border-color: var(--md-primary);
+}
+
+.ios-switch.on::after {
+  background: var(--md-primary);
+  transform: translateX(20px);
+}
+
+.am-preset-pill {
+  border-radius: 10px;
+  border: 1px solid var(--nm-border-soft);
+}
+
+.am-preset-pill.active {
+  background: var(--md-primary-container);
+  border-color: var(--md-primary);
+  color: var(--md-on-primary-container);
+}
+
+.ios-range {
+  accent-color: var(--md-primary);
+}
+
+/* ==================== Namida 悬浮柔和染色 Mini Player ==================== */
+.am-mini-player {
+  left: 10px;
+  right: 10px;
+  height: 62px;
+  border-radius: 18px;
+  background: var(--nm-mini-bg);
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  border: 1px solid var(--nm-border-soft);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  padding: 0 8px 0 9px;
+  gap: 8px;
+}
+
+.am-mini-player.playing::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--md-primary) 28%, transparent);
+  animation: nm-breathe 3.6s ease-in-out infinite;
+}
+
+.am-mini-cover {
+  width: 44px;
+  height: 44px;
+  border-radius: 9px;
+}
+
+.am-mini-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--md-on-surface);
+}
+
+.am-mini-artist {
+  font-size: 11.5px;
+  color: var(--md-on-surface-variant);
+}
+
+.am-mini-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  color: var(--nm-icon);
+}
+
+.am-mini-btn.primary {
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  background: var(--nm-mini-play-bg);
+  color: var(--md-on-primary-container);
+  box-shadow: 0 0 14px var(--nm-glow-1);
+}
+
+.am-mini-progress {
+  left: 14px;
+  right: 14px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.am-mini-progress-fill {
+  border-radius: 999px;
+  background: var(--md-primary);
+}
+
+/* ==================== Namida 底部轻盈图标导航栏 ==================== */
+.am-tab-bar {
+  background: var(--nm-tab-bg);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-top: 1px solid var(--nm-border-soft);
+  padding-top: 4px;
+}
+
+.am-tab-item {
+  height: 54px;
+  gap: 2px;
+  color: var(--md-on-surface-muted);
+}
+
+.am-tab-item.active {
+  color: var(--md-on-primary-container);
+}
+
+.m3-nav-pill {
+  position: relative;
+  width: 50px;
+  height: 28px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.m3-nav-pill::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 14px;
+  background: transparent;
+  transition: background 180ms ease;
+}
+
+.am-tab-item.active .m3-nav-pill::before {
+  background: var(--md-primary-container);
+}
+
+.am-tab-label {
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.1;
+}
+
+/* ==================== 底部 Sheet 弹层（克制 20px 圆角） ==================== */
+.am-sheet {
+  background: var(--md-surface);
+  border-top: 1px solid var(--nm-border-soft);
+  border-top-left-radius: 22px;
+  border-top-right-radius: 22px;
+  box-shadow: 0 -14px 40px rgba(0, 0, 0, 0.5);
+}
+
+.am-cand-list {
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+}
+
+.am-mode-pill {
+  border-radius: 10px;
+  border: 1px solid var(--nm-border-soft);
+}
+
+.am-mode-pill.active {
+  background: var(--md-primary-container);
+  border-color: var(--md-primary);
+  color: var(--md-on-primary-container);
+}
+
+.am-toast {
+  background: var(--md-surface);
+  border: 1px solid var(--nm-border-soft);
+  color: var(--md-on-surface);
+  font-weight: 500;
+}
+
+.am-textarea,
+.am-url-input {
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: rgba(0, 0, 0, 0.24);
+}
+
+.am-check-dot,
+.am-eq-val,
+.am-onboard-icon {
+  color: var(--md-primary);
+}
+
+.am-eq-bars span {
+  background: var(--md-primary);
+}
+
+.am-quality-summary,
+.am-offset-row {
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+}
+
+.am-shell.reduce-motion .am-mini-player.playing::before {
+  animation: none !important;
+}
+
+/* ==================== Namida 深度交互与细节打磨 ==================== */
+/* 隐藏移动端桌面预览的粗大滚动条 */
+.am-viewport,
+.am-sheet.scrollable,
+.nm-drawer-items {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.am-viewport::-webkit-scrollbar,
+.am-sheet.scrollable::-webkit-scrollbar,
+.nm-drawer-items::-webkit-scrollbar {
+  display: none;
+}
+
+/* AMOLED 纯黑模式下同步纯黑底部导航栏 */
+.am-shell.amoled .am-tab-bar {
+  background: rgba(0, 0, 0, 0.96);
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+.nm-top-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nm-home-quick {
+  margin-bottom: 14px;
+}
+
+/* 首页离线/加载失败兜底卡片 */
+.nm-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 28px 18px;
+  margin-top: 8px;
+  border-radius: 16px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+}
+
+.nm-empty-ico {
+  color: var(--nm-icon);
+  margin-bottom: 10px;
+}
+
+.nm-empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--md-on-surface);
+}
+
+.nm-empty-sub {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--md-on-surface-variant);
+}
+
+.nm-empty-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.nm-outline-btn.accent {
+  background: var(--md-primary-container);
+  border-color: color-mix(in srgb, var(--md-primary) 42%, transparent);
+  color: var(--md-on-primary-container);
+}
+
+/* 搜索页：Namida 搜索历史标签 + 暖灰图标分类卡片（取代彩虹瓷砖） */
+.nm-history-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 6px;
+}
+
+.nm-hist-chip {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  border-radius: 999px;
+}
+
+.nm-cat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.nm-cat-chip {
+  height: 50px;
+  padding: 0 13px;
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  transition:
+    transform 150ms var(--ease-expressive, cubic-bezier(0.22, 1, 0.36, 1)),
+    background 140ms ease;
+}
+
+.nm-cat-chip:active {
+  background: var(--md-surface-high);
+  transform: scale(0.97);
+}
+
+.nm-cat-ico {
+  color: var(--nm-icon);
+  flex-shrink: 0;
+}
+
+.nm-cat-name {
+  flex: 1;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--md-on-surface);
+}
+
+.nm-cat-arr {
+  color: var(--md-on-surface-muted);
+  flex-shrink: 0;
+}
+
+/* Namida 紧凑横向详情页头（专辑 / 歌单 / 歌手 / 文件夹） */
+.am-hero {
+  display: grid;
+  grid-template-columns: 98px minmax(0, 1fr);
+  grid-template-areas:
+    "art title"
+    "art sub"
+    "art meta"
+    "actions actions";
+  column-gap: 14px;
+  row-gap: 2px;
+  align-items: center;
+  text-align: left;
+  padding: 8px 0 18px;
+}
+
+.am-hero-art-wrap {
+  grid-area: art;
+  width: 98px;
+  height: 98px;
+  margin-bottom: 0;
+  border-radius: 13px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+}
+
+.am-hero-title {
+  grid-area: title;
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.25;
+  align-self: end;
+}
+
+.am-hero-subtitle {
+  grid-area: sub;
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.am-hero-meta {
+  grid-area: meta;
+  margin: 0;
+  font-size: 12px;
+  align-self: start;
+}
+
+.am-hero .am-action-pair {
+  grid-area: actions;
+  margin-top: 14px;
+  gap: 8px;
+}
+
+/* 空态按钮克制精修 */
+.am-solid-btn {
+  height: 42px;
+  padding: 0 22px;
+  border-radius: 12px;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.am-link-btn {
+  font-size: 13.5px;
+  color: var(--md-primary);
+}
+
+/* ==================== Namida 左侧滑出导航抽屉 ==================== */
+.nm-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(4px);
+}
+
+.nm-nav-drawer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 268px;
+  max-width: 82vw;
+  z-index: 45;
+  background: var(--md-surface-solid);
+  border-right: 1px solid var(--nm-border-soft);
+  box-shadow: 16px 0 44px rgba(0, 0, 0, 0.56);
+  display: flex;
+  flex-direction: column;
+  padding: 16px 12px;
+}
+
+.nm-drawer-brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 8px 10px 14px;
+  margin-bottom: 6px;
+  border-radius: 13px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+}
+
+.nm-drawer-logo {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-size: 18px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.nm-drawer-name {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--md-on-surface);
+}
+
+.nm-drawer-items {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nm-drawer-item {
+  height: 44px;
+  padding: 0 13px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: var(--md-surface-low);
+  color: var(--md-on-surface);
+  font-size: 14px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+}
+
+.nm-drawer-item svg {
+  color: var(--nm-icon);
+}
+
+.nm-drawer-item.active {
+  background: var(--md-primary-container);
+  border-color: color-mix(in srgb, var(--md-primary) 34%, transparent);
+  color: var(--md-on-primary-container);
+}
+
+.nm-drawer-item.active svg {
+  color: var(--md-on-primary-container);
+}
+
+.nm-drawer-cnt {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--md-on-surface-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.nm-drawer-sep {
+  height: 1px;
+  background: var(--nm-border-soft);
+  margin: 6px 4px;
+}
+
+.nm-drawer-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+}
+
+.nm-theme-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--nm-border-soft);
+  background: var(--md-surface-low);
+}
+
+.nm-theme-btn {
+  height: 34px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.nm-theme-btn.active {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-weight: 600;
+}
+
+.nm-drawer-btns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.nm-drawer-left-enter-active {
+  transition: transform 230ms var(--ease-expressive, cubic-bezier(0.22, 1, 0.36, 1));
+  will-change: transform;
+}
+
+.nm-drawer-left-leave-active {
+  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
+  will-change: transform;
+}
+
+.nm-drawer-left-enter-from,
+.nm-drawer-left-leave-to {
+  transform: translate3d(-100%, 0, 0);
 }
 </style>

@@ -18,6 +18,8 @@ export interface MobilePrefs {
   showSpectrum: boolean;
   reduceMotion: boolean;
   hapticEnabled: boolean;
+  dynamicTheme: boolean;
+  amoledBlack: boolean;
   songListStyle: SongListStyle;
   timeFormat: TimeDisplayFormat;
   searchPlayBehavior: PlayBehavior;
@@ -54,6 +56,8 @@ export const createDefaultMobilePrefs = (): MobilePrefs => ({
   showSpectrum: false,
   reduceMotion: false,
   hapticEnabled: true,
+  dynamicTheme: true,
+  amoledBlack: false,
   songListStyle: "comfortable",
   timeFormat: "remaining",
   searchPlayBehavior: "current",
